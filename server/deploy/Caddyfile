@@ -1,0 +1,6 @@
+# 放到 /etc/caddy/Caddyfile，改 api.zhu.gd 为你的实际域名
+# Caddy 会自动申请 Let's Encrypt 证书（需要域名 A 记录指向主机公网 IP，且 80/443 放行）
+api.zhu.gd {
+    encode gzip
+    reverse_proxy 127.0.0.1:8889
+}

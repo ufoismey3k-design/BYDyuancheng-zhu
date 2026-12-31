@@ -1,0 +1,18 @@
+# 密钥/账号（永远不要提交）
+server/secrets.enc
+server/master.key
+server/tokens.json
+server/bydkz.ini
+server/bydkz_access.log
+*.jks
+*.keystore
+local.properties
+gradle.properties.local
+
+# 构建产物
+android/.gradle/
+android/build/
+android/app/build/
+android/app/release/
+__pycache__/
+*.pyc

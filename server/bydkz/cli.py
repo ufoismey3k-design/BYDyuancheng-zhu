@@ -1,0 +1,290 @@
+"""命令行入口。
+
+用法：
+    python -m bydkz.cli init            生成 bydkz.ini 模板
+    python -m bydkz.cli login           测试登录并列出车辆
+    python -m bydkz.cli status          查询实时车况
+    python -m bydkz.cli verify          验证控车密码
+    python -m bydkz.cli ctrl <command> [params_json]
+    python -m bydkz.cli serve           启动本地 HTTP API（默认 8889）
+    python -m bydkz.cli raw <endpoint> <inner_json>   调试任意接口
+    python -m bydkz.cli token list|add|reset|revoke|enable|rm [名称]   管理手机令牌（本机执行）
+"""
+
+from __future__ import annotations
+
+import configparser
+import json
+import os
+import sys
+
+from .client import BydClient, BydConfig, BydError
+from .secrets_vault import decrypt_dict, read_master
+from .server import Gateway, serve
+
+INI_PATH = os.environ.get("BYDKZ_INI", os.path.join(os.getcwd(), "bydkz.ini"))
+
+TEMPLATE = """[byd]
+# 比亚迪 App 账号（注意：登录会踢掉手机端同账号会话）
+username =
+password =
+# 6 位控车密码（App 里设置的控制密码）
+pin =
+# 留空则自动取账号下第一辆车
+vin =
+# 1 王朝 / 2 海洋 / 3 腾势 / 4 仰望 / 5 方程豹
+target_brand = 2
+# 账号是否车主本人：1=车主本人，0=授权账号（非车主，identifierType 用 1）
+is_owner = 0
+# 车系名（车控请求 autoType）
+autotype = 宋PLUS EV
+# 设备名（可留空）
+devicename = 
+# 设备指纹，首次运行可保留随机生成值
+imei_md5 =
+imei =
+mac = 00:00:00:00:00:00
+model = XIAOMI
+mod = Xiaomi
+mobile_brand = XIAOMI
+mobile_model = POCO F1
+sdk = 35
+os_version = 35
+network_operator = 无
+
+[server]
+host = 0.0.0.0
+port = 8889
+# any=接受多种 sign 推导；off=不校验
+sign_mode = any
+# 留空则用 pin 推导
+sign_key =
+# 可选：仅允许这些来源 IP 访问，逗号分隔；留空=不限
+allowed_ips =
+"""
+
+
+def load_config(path: str = INI_PATH) -> tuple[BydConfig, dict]:
+    cp = configparser.ConfigParser()
+    cp.read(path, encoding="utf-8")
+    b = cp["byd"] if cp.has_section("byd") else {}
+    s = cp["server"] if cp.has_section("server") else {}
+
+    def g(key, default=""):
+        val = (b.get(key) or "").strip() if hasattr(b, "get") else default
+        return val or os.environ.get("BYD_" + key.upper(), default)
+
+    # 部署期加密的密钥保险箱：secrets.enc（与 ini 同目录）优先于 ini 中的明文
+    sec = {}
+    base_dir = os.path.dirname(os.path.abspath(path)) or "."
+    sec_file = os.environ.get("BYDKZ_SECRETS") or os.path.join(base_dir, "secrets.enc")
+    if os.path.isfile(sec_file):
+        master = read_master(base_dir)
+        if master:
+            try:
+                with open(sec_file, encoding="utf-8") as f:
+                    sec = decrypt_dict(f.read(), master)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[bydkz] 警告: 无法解密 {sec_file}: {exc}", file=sys.stderr)
+        else:
+            print("[bydkz] 警告: 找到 secrets.enc 但缺少主密钥 (BYDKZ_MASTER_KEY 或 master.key)", file=sys.stderr)
+
+    cfg = BydConfig(
+        username=str(sec.get("phone") or g("username")),
+        password=str(sec.get("password") or g("password")),
+        pin=str(sec.get("pin") or g("pin")),
+        imei_md5=g("imei_md5") or BydConfig().imei_md5,
+        imei=g("imei") or BydConfig().imei,
+        mac=g("mac", "00:00:00:00:00:00"),
+        model=g("model", "XIAOMI"),
+        mod=g("mod", "Xiaomi"),
+        mobile_brand=g("mobile_brand", "XIAOMI"),
+        mobile_model=g("mobile_model", "POCO F1"),
+        sdk=g("sdk", "35"),
+        os_version=g("os_version", "35"),
+        network_operator=g("network_operator", "无"),
+        target_brand=g("target_brand", "2"),
+        vehicle_brand=g("target_brand", "2"),
+        is_owner=g("is_owner", "1").strip() not in ("0", "false", "False"),
+        auto_type=g("autotype", "宋PLUS EV"),
+        device_name=g("devicename", ""),
+        verify_ssl=g("verify_ssl", "true").lower() != "false",
+    )
+    server_opts = {
+        "host": (s.get("host") or "0.0.0.0").strip(),
+        "port": int((s.get("port") or "8889").strip()),
+        "sign_mode": (s.get("sign_mode") or "hmac").strip(),
+        "sign_key": (s.get("sign_key") or "").strip(),
+        "allow_raw": (s.get("allow_raw") or "0").strip() in ("1", "true", "yes"),
+        "arm_seconds": int((s.get("arm_seconds") or "120").strip() or 120),
+        "vin": g("vin"),
+        "tokens": _load_tokens(os.path.join(base_dir, "tokens.json")),
+    }
+    return cfg, server_opts
+
+
+def _load_tokens(path: str) -> list:
+    if not os.path.isfile(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _save_tokens(path: str, tokens: list) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(tokens, f, ensure_ascii=False, indent=1)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def token_cli(sub: str, args: list[str]) -> int:
+    """令牌管理（只能在服务器本机执行，拥有服务器主权即可重置/下发）。"""
+    import secrets as _secrets
+    from datetime import datetime
+
+    path = os.path.join(os.path.dirname(os.path.abspath(INI_PATH)) or ".", "tokens.json")
+    tokens = _load_tokens(path)
+    name = args[0].strip() if args else ""
+    if sub == "list":
+        if not tokens:
+            print("(tokens.json 为空，当前回退使用 bydkz.ini 的 sign_key)")
+        for t in tokens:
+            print(f"{t.get('name','?'):16s} {'启用' if t.get('enabled', True) else '已吊销'}  {t.get('token','')}  {t.get('created','')}")
+        return 0
+    if sub == "add":
+        if not name:
+            print("用法: token add <名称>")
+            return 1
+        if any(t.get("name") == name for t in tokens):
+            print(f"已存在同名令牌 {name}，请用 token reset {name} 重置")
+            return 1
+        tok = _secrets.token_hex(16).upper()
+        tokens.append({"name": name, "token": tok, "enabled": True, "created": datetime.now().strftime("%Y-%m-%d %H:%M")})
+        _save_tokens(path, tokens)
+        print(f"已为 {name} 生成令牌（请填到该手机的 APK「API 令牌」里，不要外传）:\n{tok}")
+        return 0
+    if sub in ("reset", "revoke", "enable", "rm"):
+        if not name:
+            print(f"用法: token {sub} <名称>")
+            return 1
+        found = [t for t in tokens if t.get("name") == name]
+        if not found:
+            print(f"没有名为 {name} 的令牌")
+            return 1
+        if sub == "reset":
+            tok = _secrets.token_hex(16).upper()
+            found[0]["token"] = tok
+            found[0]["enabled"] = True
+            _save_tokens(path, tokens)
+            print(f"已重置 {name} 的令牌（旧令牌立即失效）:\n{tok}")
+        elif sub == "revoke":
+            found[0]["enabled"] = False
+            _save_tokens(path, tokens)
+            print(f"已吊销 {name} 的令牌（该手机立即无法访问，可随时 token enable 恢复或 rm 删除）")
+        elif sub == "enable":
+            found[0]["enabled"] = True
+            _save_tokens(path, tokens)
+            print(f"已恢复 {name} 的令牌")
+        elif sub == "rm":
+            tokens = [t for t in tokens if t.get("name") != name]
+            _save_tokens(path, tokens)
+            print(f"已删除 {name}")
+        return 0
+    print("用法: token {list|add|reset|revoke|enable|rm} [名称]")
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+
+    if cmd == "init":
+        if os.path.exists(INI_PATH):
+            print(f"已存在: {INI_PATH}")
+            return 1
+        with open(INI_PATH, "w", encoding="utf-8") as f:
+            f.write(TEMPLATE)
+        print(f"已生成配置模板: {INI_PATH}，请填写账号/密码/PIN 后重试")
+        return 0
+
+    if cmd == "token":
+        return token_cli(rest[0] if rest else "list", rest[1:])
+
+    cfg, sopts = load_config()
+
+    try:
+        if cmd == "login":
+            c = BydClient(cfg)
+            sess = c.login()
+            print("登录成功:", {k: (v[:8] + "…" if isinstance(v, str) and len(v) > 12 else v) for k, v in sess.items()})
+            cars = c.get_vehicles()
+            print(f"车辆数: {len(cars)}")
+            for v in cars:
+                print(" -", v.get("vin"), v.get("vehicleName") or v.get("modelName") or "", v.get("seriesName") or "")
+            return 0
+
+        if cmd == "status":
+            c = BydClient(cfg)
+            c.login()
+            cars = c.get_vehicles()
+            vin = sopts["vin"] or cars[0]["vin"]
+            data = c.poll_realtime(vin)
+            print(json.dumps(data, ensure_ascii=False, indent=2)[:4000])
+            return 0
+
+        if cmd == "verify":
+            c = BydClient(cfg)
+            c.login()
+            cars = c.get_vehicles()
+            vin = sopts["vin"] or cars[0]["vin"]
+            print(c.verify_pin(vin))
+            return 0
+
+        if cmd == "ctrl":
+            if not rest:
+                print("用法: ctrl <commandType> [params_json]")
+                return 1
+            command = rest[0]
+            params = json.loads(rest[1]) if len(rest) > 1 else None
+            c = BydClient(cfg)
+            c.login()
+            cars = c.get_vehicles()
+            vin = sopts["vin"] or cars[0]["vin"]
+            print(json.dumps(c.remote_control(vin, command, params), ensure_ascii=False, indent=2))
+            return 0
+
+        if cmd == "raw":
+            if len(rest) < 2:
+                print("用法: raw <endpoint> <inner_json>")
+                return 1
+            c = BydClient(cfg)
+            c.login()
+            inner = json.loads(rest[1])
+            outer, ck = c._token_envelope(inner, inner.get("vin"))
+            print(json.dumps(c._post(rest[0], outer), ensure_ascii=False, indent=2))
+            return 0
+
+        if cmd == "serve":
+            gw = Gateway(cfg, vin=sopts["vin"], sign_mode=sopts["sign_mode"], sign_key=sopts["sign_key"],
+                         allowed_ips=sopts.get("allowed_ips", ""), allow_raw=sopts.get("allow_raw", False),
+                         arm_seconds=sopts.get("arm_seconds", 120), tokens=sopts.get("tokens", []))
+            serve(gw, host=sopts["host"], port=sopts["port"])
+            return 0
+
+        print(f"未知命令: {cmd}")
+        return 1
+    except BydError as exc:
+        print("失败:", exc, f"(code={exc.code})")
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,20 @@
+[Unit]
+Description=byDKZ local car-control API (Bydkz companion)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/bydkz
+Environment=PYTHONUNBUFFERED=1
+Environment=BYDKZ_INI=/opt/bydkz/bydkz.ini
+ExecStart=/usr/bin/env python3 -m bydkz.cli serve
+Restart=always
+RestartSec=5
+# 只允许读自己的配置，禁止提权
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

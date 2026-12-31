@@ -1,0 +1,455 @@
+"""本地 HTTP API：给 Bydkz 手机端（或任意浏览器/脚本）调用的控车接口。
+
+形态与「比亚迪APP控制」exe 一致：
+    GET http://<本机IP>:8889/byd?id=<命令>&sign=<签名>
+
+命令表（32 个，取自 exe 内置文案）：
+    ssck 获取车辆实时数据      ssck1 可视化车辆信息
+    sdcm 锁定车辆              jscm  解锁车辆
+    znpd 智能判断锁/解锁        znpds 智能判断锁/解锁上电
+    jssd 解锁后自动上电        ktgb  熄火
+    ktdk9 开空调(默认25度)      hbxk  打开后备箱 / hbxg 关闭后备箱
+    sdmd 双闪+鸣笛             clsd  双闪
+    cctq 降窗透气              gbcc  关闭全车车窗
+    ztfk/ztfg 主驾通风 开/关    zjrk/zjrg 主驾加热 开/关
+    ftfk/ftfg 副驾通风 开/关    fjrk/fjrg 副驾加热 开/关
+    yycd/yygb 预约充电 开/关    cxwz/cxwz1 车辆位置
+    gps 48小时轨迹  jszk 最近一周  jsyk 上月  jlxc/jsxc 行程记录
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from . import client as api
+from .client import BydClient, BydConfig, BydError
+from .status_html import render_status_html
+
+# 座椅控制参数模板（字段取自 exe 内的 controlParamsMap 字面量）
+_SEAT_TEMPLATE = {
+    "rrThreeRowSeatVentilationState": 0,
+    "rrThreeRowSeatHeatState": 0,
+    "lrThreeRowSeatHeatState": 0,
+    "remoteMode": 1,
+    "mainVentilation": 3,
+    "rrSeatVentilationState": 0,
+    "lrSeatVentilationState": 0,
+    "mainHeat": 3,
+    "copilotVentilation": 3,
+    "lrSeatHeatState": 0,
+    "copilotHeat": 3,
+    "rrSeatHeatState": 0,
+    "lrThreeRowSeatVentilationState": 0,
+}
+
+
+def seat_params(**overrides) -> dict:
+    p = dict(_SEAT_TEMPLATE)
+    p.update(overrides)
+    return p
+
+
+def hvac_params(temp_scale: int = 9, time_span: int = 1) -> dict:
+    """空调参数：temp_scale 为 1-17（9 ≈ 25℃），time_span 1=10分钟 … 5=30分钟。"""
+    return {
+        "mainSettingTemp": temp_scale,
+        "copilotSettingTemp": temp_scale,
+        "cycleMode": 2,
+        "remoteMode": 4,
+        "timeSpan": time_span,
+        "airAccuracy": 1,
+        "airConditioningMode": 1,
+    }
+
+
+def windows_params(yh: int = 5, zh: int = 5, zq: int = 5, yq: int = 5) -> dict:
+    """降窗透气参数：四门降窗档位（取值同 exe 配置 cctqYh/cctqZh/cctqZq/cctqYq，默认 5）。"""
+    return {"downWindowsYh": yh, "downWindowsZh": zh, "downWindowsZq": zq, "downWindowsYq": yq}
+
+
+class Gateway:
+    """封装 BydClient：登录态维护 + 命令执行。"""
+
+    # 危险指令：必须先在 arm_seconds 窗口内调用过 id=arm（二次确认）才允许执行
+    DANGER_IDS = {
+        "jscm", "jssd", "znpd", "znpds", "sdcm", "ktdk9", "ktgb", "hbxk", "hbxg",
+        "sdmd", "clsd", "cctq", "gbcc", "ztfk", "ztfg", "zjrk", "zjrg",
+        "ftfk", "ftfg", "fjrk", "fjrg", "yycd", "yygb",
+    }
+
+    def __init__(self, cfg: BydConfig, vin: str = "", sign_mode: str = "hmac", sign_key: str = "",
+                 allowed_ips: str = "", allow_raw: bool = False, arm_seconds: int = 120,
+                 tokens: list | None = None):
+        self.cfg = cfg
+        self.client = BydClient(cfg)
+        self.vin = vin
+        self.sign_mode = sign_mode
+        self.tokens = tokens or []          # [{name, token, enabled}]
+        self.sign_key = sign_key or cfg.pin
+        self.allowed_ips = {ip.strip() for ip in allowed_ips.split(",") if ip.strip()}
+        self.allow_raw = allow_raw
+        self.arm_seconds = max(10, int(arm_seconds))
+        self.arm_until = 0.0
+        self._nonces: dict = {}
+        self._auth_lock = threading.Lock()
+        self.lock = threading.Lock()
+        self._last_ctrl = 0.0
+
+    def ensure_login(self):
+        if not self.client.session:
+            self.client.login()
+
+    def ensure_vin(self) -> str:
+        if self.vin:
+            return self.vin
+        self.ensure_login()
+        cars = self.client.get_vehicles()
+        if not cars:
+            raise BydError("账号下没有可用车辆")
+        self.vin = cars[0]["vin"]
+        return self.vin
+
+    def _with_relogin(self, fn):
+        try:
+            return fn()
+        except BydError as exc:
+            # 掉线类错误：重新登录后重试一次
+            if exc.code in ("20", "22", "401", "4001", "4002", "4003"):
+                self.client.session = {}
+                self.client.login()
+                return fn()
+            raise
+
+    # ---- 具体命令 ----
+    def cmd_status(self) -> dict:
+        vin = self.ensure_vin()
+        self.ensure_login()
+        return self._with_relogin(lambda: self.client.poll_realtime(vin))
+
+    def cmd_control(self, command: str, params: dict | None = None) -> dict:
+        vin = self.ensure_vin()
+        self.ensure_login()
+        return self._with_relogin(lambda: self.client.remote_control(vin, command, params))
+
+    def run(self, cmd: str) -> dict:
+        cmd = cmd.lower()
+        if cmd in ("ssck", "ssck1"):
+            return self.cmd_status()
+        if cmd == "sdcm":
+            return self.cmd_control(api.CMD_LOCK)
+        if cmd == "jscm":
+            return self.cmd_control(api.CMD_UNLOCK)
+        if cmd == "znpd":
+            st = self.cmd_status()
+            locked = _is_locked(st)
+            return self.cmd_control(api.CMD_UNLOCK if locked else api.CMD_LOCK)
+        if cmd == "znpds":
+            st = self.cmd_status()
+            locked = _is_locked(st)
+            return self.cmd_control(api.CMD_UNLOCK if locked else api.CMD_LOCK)
+        if cmd == "jssd":
+            return self.cmd_control(api.CMD_UNLOCK)
+        if cmd == "ktgb":
+            return self.cmd_control(api.CMD_STOP_CLIMATE)
+        if cmd == "ktdk9":
+            return self.cmd_control(api.CMD_START_CLIMATE, hvac_params())
+        if cmd == "hbxk":
+            return self.cmd_control(api.CMD_OPEN_TRUNK)
+        if cmd == "hbxg":
+            return self.cmd_control(api.CMD_CLOSE_TRUNK)
+        if cmd == "sdmd":
+            return self.cmd_control(api.CMD_FIND_CAR)
+        if cmd == "clsd":
+            return self.cmd_control(api.CMD_FLASH)
+        if cmd == "gbcc":
+            return self.cmd_control(api.CMD_CLOSE_WINDOWS)
+        if cmd == "cctq":
+            return self.cmd_control("DOWNWINDOW", windows_params())
+        if cmd == "ztfk":
+            return self.cmd_control(api.CMD_SEAT, seat_params(mainVentilation=1))
+        if cmd == "ztfg":
+            return self.cmd_control(api.CMD_SEAT, seat_params(mainVentilation=3))
+        if cmd == "zjrk":
+            return self.cmd_control(api.CMD_SEAT, seat_params(mainHeat=1))
+        if cmd == "zjrg":
+            return self.cmd_control(api.CMD_SEAT, seat_params(mainHeat=3))
+        if cmd == "ftfk":
+            return self.cmd_control(api.CMD_SEAT, seat_params(copilotVentilation=1))
+        if cmd == "ftfg":
+            return self.cmd_control(api.CMD_SEAT, seat_params(copilotVentilation=3))
+        if cmd == "fjrk":
+            return self.cmd_control(api.CMD_SEAT, seat_params(copilotHeat=1))
+        if cmd == "fjrg":
+            return self.cmd_control(api.CMD_SEAT, seat_params(copilotHeat=3))
+        if cmd in ("yycd", "yygb", "cxwz", "cxwz1", "gps", "jszk", "jsyk", "jlxc", "jsxc"):
+            raise BydError(f"命令 {cmd} 尚未实现（需要抓包校准接口）", "NOT_IMPL")
+        raise BydError(f"未知命令: {cmd}", "UNKNOWN_CMD")
+
+    # ---- HMAC 请求签名（防窃听重放）----
+    HMAC_WINDOW = 120  # 秒
+
+    def verify_hmac(self, cmd: str, ts: str, nonce: str, sign: str) -> tuple[bool, str, str]:
+        """sign = HMAC_SHA256(token, f"{id}|{ts}|{n}") 的小写 hex；ts 为 Unix 秒，n 为随机串，120 秒内且不重复。
+        支持多令牌（tokens.json，每部手机一个），返回 (ok, reason, token_name)。"""
+        keys = [(t.get("name", "?"), t.get("token", "")) for t in self.tokens if t.get("enabled", True) and t.get("token")]
+        if not keys and self.sign_key:
+            keys = [("default", self.sign_key)]
+        if not keys:
+            return False, "服务端未配置令牌", ""
+        try:
+            t = int(ts)
+        except (TypeError, ValueError):
+            return False, "ts 参数无效", ""
+        now = time.time()
+        if abs(now - t) > self.HMAC_WINDOW:
+            return False, "请求时间戳过期", ""
+        if not nonce or len(nonce) < 8 or len(nonce) > 64:
+            return False, "n 参数无效", ""
+        msg = f"{cmd}|{ts}|{nonce}".encode("utf-8")
+        matched = ""
+        for name, key in keys:
+            want = hmac.new(key.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+            if hmac.compare_digest(want, (sign or "").lower()):
+                matched = name
+                break
+        if not matched:
+            return False, "签名校验失败", ""
+        with self._auth_lock:
+            self._nonces = {k: v for k, v in self._nonces.items() if now - v <= self.HMAC_WINDOW}
+            if nonce in self._nonces:
+                return False, "请求已使用过（重放）", ""
+            self._nonces[nonce] = now
+        return True, "", matched
+
+    def arm(self) -> int:
+        self.arm_until = time.time() + self.arm_seconds
+        return self.arm_seconds
+
+    def is_armed(self) -> bool:
+        return time.time() < self.arm_until
+
+    # ---- 签名校验 ----
+    def check_sign(self, cmd: str, sign: str) -> bool:
+        mode = self.sign_mode
+        if mode == "off":
+            return True
+        key = self.sign_key
+        if not key:
+            return False
+        if mode == "md5":
+            cand = {hashlib.md5(key.encode()).hexdigest()}
+        elif mode == "md5_id_key":
+            cand = {hashlib.md5((cmd + key).encode()).hexdigest()}
+        elif mode == "md5_key_id":
+            cand = {hashlib.md5((key + cmd).encode()).hexdigest()}
+        elif mode == "md5_id_amp_key":
+            cand = {hashlib.md5(f"{cmd}&{key}".encode()).hexdigest()}
+        elif mode == "md5_key_amp_id":
+            cand = {hashlib.md5(f"{key}&{cmd}".encode()).hexdigest()}
+        elif mode == "md5_key_upper":
+            cand = {hashlib.md5(key.upper().encode()).hexdigest()}
+        elif mode == "raw":
+            cand = {key}
+        else:  # any：兼容多种推导（仅用于过渡）
+            cand = {
+                hashlib.md5(key.encode()).hexdigest(),
+                hashlib.md5((cmd + key).encode()).hexdigest(),
+                hashlib.md5((key + cmd).encode()).hexdigest(),
+                hashlib.md5(f"{cmd}&{key}".encode()).hexdigest(),
+                hashlib.md5(f"{key}&{cmd}".encode()).hexdigest(),
+                hashlib.md5(key.upper().encode()).hexdigest(),
+                key,
+            }
+        return sign.lower() in {c.lower() for c in cand}
+
+
+def _is_locked(status: dict) -> bool:
+    """从车况数据里猜一个「是否已锁」的标志；猜不到默认当作已锁。"""
+    def walk(obj):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                lk = k.lower()
+                if "lock" in lk and not isinstance(v, (dict, list)):
+                    if v in (1, "1", True, "true", "LOCKED", "locked"):
+                        return True
+                    if v in (0, "0", False, "false", "UNLOCKED", "unlocked"):
+                        return False
+                r = walk(v)
+                if r is not None:
+                    return r
+        elif isinstance(obj, list):
+            for it in obj:
+                r = walk(it)
+                if r is not None:
+                    return r
+        return None
+
+    r = walk(status)
+    return True if r is None else r
+
+
+class Handler(BaseHTTPRequestHandler):
+    gateway: Gateway = None  # type: ignore
+
+    def log_message(self, fmt, *args):  # 简化日志
+        line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {self.address_string()} {fmt % args}"
+        print(line, flush=True)
+        try:
+            with open("bydkz_access.log", "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
+    def _send_json(self, obj, status: int = 200):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    # 简易防爆破：按 IP 记失败次数，超阈值锁定一段时间
+    _fail_lock = threading.Lock()
+    _fails: dict = {}   # ip -> [first_fail_ts, count, locked_until]
+
+    FAIL_LIMIT = 5
+    FAIL_WINDOW = 600     # 单个 IP 10 分钟内最多错 5 次
+    LOCK_SECONDS = 1800   # 锁 30 分钟
+    GLOBAL_FAIL_LIMIT = 300   # 全局：1 小时内所有 IP 累计错 300 次 → 全局暂停
+    GLOBAL_FAIL_WINDOW = 3600
+    GLOBAL_LOCK_SECONDS = 3600
+    _global_fails: list = []   # [ts, ...]
+    _global_lock_until = 0.0
+
+    def _client_ip(self) -> str:
+        # 经 nginx/caddy 反代时取 X-Real-IP / X-Forwarded-For
+        for h in ("X-Real-IP", "X-Forwarded-For"):
+            v = self.headers.get(h)
+            if v:
+                return v.split(",")[0].strip()
+        return self.client_address[0]
+
+    def _is_locked(self, ip: str) -> bool:
+        now = time.time()
+        with self._fail_lock:
+            if Handler._global_lock_until > now:
+                return True
+            rec = self._fails.get(ip)
+            return bool(rec and rec[2] > now)
+
+    def _record_fail(self, ip: str):
+        now = time.time()
+        with self._fail_lock:
+            rec = self._fails.get(ip)
+            if not rec or now - rec[0] > self.FAIL_WINDOW:
+                rec = [now, 0, 0]
+            rec[1] += 1
+            if rec[1] >= self.FAIL_LIMIT:
+                rec[2] = now + self.LOCK_SECONDS
+                rec[1] = 0
+                rec[0] = now
+            self._fails[ip] = rec
+            # 全局统计（防分布式爆破）
+            g = [t for t in Handler._global_fails if now - t <= self.GLOBAL_FAIL_WINDOW]
+            g.append(now)
+            Handler._global_fails = g
+            if len(g) >= self.GLOBAL_FAIL_LIMIT:
+                Handler._global_lock_until = now + self.GLOBAL_LOCK_SECONDS
+                Handler._global_fails = []
+
+    def _clear_fail(self, ip: str):
+        with self._fail_lock:
+            self._fails.pop(ip, None)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        ip = self._client_ip()
+        if parsed.path == "/ping":
+            self._send_json({"code": 200, "msg": "pong"})
+            return
+        if not parsed.path.startswith("/byd"):
+            self._send_json({"code": 404, "msg": "not found"}, 404)
+            return
+        gw = self.gateway
+        if gw.allowed_ips and ip not in gw.allowed_ips:
+            self._send_json({"code": 403, "msg": "forbidden"}, 403)
+            return
+        if self._is_locked(ip):
+            self._send_json({"code": 429, "msg": "尝试次数过多，请稍后再试"}, 429)
+            return
+        cmd = (qs.get("id") or [""])[0].strip()
+        sign = (qs.get("sign") or [""])[0].strip()
+        if not cmd:
+            self._send_json({"code": 400, "msg": "缺少 id 参数"}, 400)
+            return
+        # 鉴权：hmac（默认，推荐）或旧版 raw/md5（allow_raw 打开时兼容）
+        auth_ok = False
+        token_name = ""
+        if gw.sign_mode == "hmac" or (gw.sign_mode not in ("raw", "any", "md5", "off") and True):
+            ts = (qs.get("ts") or [""])[0].strip()
+            nonce = (qs.get("n") or [""])[0].strip()
+            ok, why, token_name = gw.verify_hmac(cmd, ts, nonce, sign)
+            if ok:
+                auth_ok = True
+            elif gw.allow_raw and gw.sign_key and sign == gw.sign_key:
+                auth_ok = True
+            elif gw.sign_mode == "hmac":
+                self._record_fail(ip)
+                self._send_json({"code": 403, "msg": f"鉴权失败：{why}"}, 403)
+                return
+        if not auth_ok and gw.sign_mode != "hmac":
+            if gw.check_sign(cmd, sign):
+                auth_ok = True
+        if not auth_ok:
+            self._record_fail(ip)
+            self._send_json({"code": 403, "msg": "你的sign码错误,请确定是否与配置文件中控车密码一致！"}, 403)
+            return
+        self._clear_fail(ip)
+        # 令牌自检：APK 设置页“测试连接”用，不触碰车辆
+        if cmd.lower() == "check":
+            self._send_json({"code": 200, "msg": "ok", "token": token_name, "id": "check"})
+            return
+        # 二次确认（arm）：危险指令必须在窗口内先调用 id=arm
+        if cmd.lower() == "arm":
+            ttl = gw.arm()
+            self._send_json({"code": 200, "msg": "armed", "ttl": ttl})
+            return
+        if cmd.lower() in Gateway.DANGER_IDS and not gw.is_armed():
+            self._send_json({"code": 403, "msg": "危险操作需二次确认：请先调用 arm", "need_arm": True, "id": cmd}, 403)
+            return
+        try:
+            if cmd.lower() == "ssck1":
+                data = self.gateway.run("ssck")
+                page = render_status_html(data).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(page)))
+                self.end_headers()
+                self.wfile.write(page)
+                return
+            data = self.gateway.run(cmd)
+            self._send_json({"code": 200, "msg": "ok", "id": cmd, "data": data})
+        except BydError as exc:
+            self._send_json({"code": 500, "msg": str(exc), "id": cmd, "err_code": exc.code})
+        except Exception as exc:  # noqa: BLE001
+            self._send_json({"code": 500, "msg": f"{type(exc).__name__}: {exc}", "id": cmd})
+
+
+def serve(gateway: Gateway, host: str = "0.0.0.0", port: int = 8889):
+    handler = type("BoundHandler", (Handler,), {"gateway": gateway})
+    httpd = ThreadingHTTPServer((host, port), handler)
+    print(f"本地控车 API 已启动: http://{host}:{port}/byd?id=ssck&sign=<sign>")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("bye")
+    finally:
+        httpd.server_close()

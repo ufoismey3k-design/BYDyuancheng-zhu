@@ -1,0 +1,12 @@
+<resources>
+    <style name="Theme.Bydkz" parent="Theme.MaterialComponents.Light.NoActionBar">
+        <item name="colorPrimary">#6A4DF0</item>
+        <item name="colorPrimaryVariant">#5B3DF5</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondary">#6A4DF0</item>
+        <item name="colorOnSecondary">#FFFFFF</item>
+        <item name="android:statusBarColor">#F4F1FB</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowBackground">#F4F1FB</item>
+    </style>
+</resources>
