@@ -2,7 +2,7 @@
 
 ### 把比亚迪控车搬回自己的服务器：自托管服务端 + 轻量安卓客户端
 
-*一台常驻 Linux 主机替你登录官方云、下发指令；手机只跟你的服务器说话——凭据加密落盘、令牌不进 URL、危险指令先过二次确认。*
+*一台常驻 Linux 主机替你登录官方云、下发指令；手机只跟你的服务器说话，凭据只留在自己主机。*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-2ea44f.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.8%2B-3776AB?logo=python&logoColor=white)](server/bydkz)
@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Linux-333333?logo=linux&logoColor=white)](server/deploy)
 [![Self-hosted](https://img.shields.io/badge/Self--hosted-yes-F4B400)](server/deploy)
 
-[产品定位](#为什么做-byd远程) · [核心能力](#核心能力) · [系统架构](#系统架构) · [快速开始](#快速开始) · [安全与鉴权](#安全与鉴权) · [参与贡献与交流](#参与贡献与交流)
+[产品定位](#为什么做-byd远程) · [核心能力](#核心能力) · [系统架构](#系统架构) · [快速开始](#快速开始) · [参与贡献与交流](#参与贡献与交流)
 
 * * *
 
@@ -20,11 +20,11 @@
 
 | 维度 | 官方比亚迪 App | 原版 Bydkz（闭源 PC 端） | **BYD远程** |
 |---|---|---|---|
-| **数据与凭据** | 官方托管 | 账号密码交给闭源加壳 exe | **凭据加密存于自己的服务器（PBKDF2 + AES-256-CBC + HMAC），APK 不存控车密码** |
-| **通信鉴权** | 官方 SDK | 6 位 PIN 明文拼进 HTTP URL | **HMAC-SHA256 逐请求签名（令牌不上网）+ 时间窗 + nonce 防重放** |
-| **误触/劫持防护** | 无 | 无 | **解锁/锁车/后备箱/空调/熄火等危险指令需先 `arm` 二次确认（120 秒窗口）** |
+| **数据与凭据** | 官方托管 | 账号密码交给闭源加壳 exe | **凭据加密存于自己的服务器，APK 不存控车密码** |
+| **通信鉴权** | 官方 SDK | 6 位 PIN 明文拼进 HTTP URL | **逐请求签名鉴权，令牌不出现在 URL 里** |
+| **误触防护** | 无 | 无 | **解锁/锁车/空调等敏感指令需二次确认** |
 | **部署形态** | 装 App 即用 | 必须 Windows + 管理员 + 内核驱动 + 系统证书 | **纯 Python 标准库服务端，Linux 一键部署；APK 只认你自己的地址** |
-| **可控性** | 不可改 | 闭源、停更 | **MIT 开源；多手机多令牌，丢失可单令牌吊销/重置** |
+| **可控性** | 不可改 | 闭源、停更 | **MIT 开源；多手机可分别授权，丢失可单独吊销** |
 
 ## 核心能力
 
@@ -32,7 +32,7 @@
 
 - **基础车控**：解锁车门（`jscm`）、解锁上电（`jssd`）、智能解锁/上电（`znpd`/`znpds`）、锁定车辆（`sdcm`）、仅双闪（`clsd`）、闪灯鸣笛（`sdmd`）、车窗透气（`cctq`）、一键关窗（`gbcc`）、开/关后备箱（`hbxk`/`hbxg`）。
 - **温控与空调**：主/副驾座椅通风加热独立开关、开空调（默认 25℃）、一键熄火；预约充电（接口已预留，待接入）。
-- **双通道指令**：点按立即下发，返回结果由服务端解析后回传；每次控车自动先过 `arm` 确认窗口。
+- **指令回执**：点按立即下发，返回结果由服务端解析后回传。
 
 ### 2. 实时车况可视化
 
@@ -41,27 +41,27 @@
 
 ### 3. 蓝牙近场无感解锁
 
-- **常驻通知保活**：前台服务持续扫描已绑定的车辆蓝牙（如 `BYD BLE3`），通知栏实时显示 `信号 -52 dBm · 已进入解锁范围 · 解锁≥-60 锁定≤-80`。
-- **RSSI 阈值自动控车**：信号强于解锁阈值且过冷却时间自动解锁（可选“解锁并上电”），弱于锁定阈值自动锁车。
+- **常驻通知保活**：前台服务持续扫描已绑定的车辆蓝牙（如 `BYD BLE3`），通知栏实时显示信号强度与当前区域。
+- **RSSI 阈值自动控车**：信号强于解锁阈值自动解锁（可选“解锁并上电”），弱于锁定阈值自动锁车。
 - **设备按信号排序**：扫描列表从强到弱排列，已绑定标 `✓`、最强候选标 `⭐`，停车场里一堆 BYD 蓝牙也能一眼找到自己的车。
 
 ### 4. 自托管与凭据隔离
 
-- **部署期加密保险箱**：`install.sh` 交互询问车主手机号 / 登录密码 / 6 位控车 PIN，加密写入 `secrets.enc`（主密钥 `master.key` 0600），`bydkz.ini` 无任何明文凭据。
+- **部署期收集凭据**：`install.sh` 交互询问车主手机号 / 登录密码 / 6 位控车 PIN，加密保存在服务器本地，`bydkz.ini` 里没有明文凭据。
 - **APK 零密钥**：安装包不内置令牌、不含服务器地址；地址与令牌都在设置页手填，源码仓库可公开。
 
-### 5. 可审计的鉴权与防误触
+### 5. 多设备与可控性
 
-- **多令牌体系**：`tokens.json` 每部手机一个令牌，服务端本机命令 `token list/add/reset/revoke/enable/rm` 管理；手机丢失或 APK 泄露，吊销对应令牌即可，不影响其他设备。
-- **防爆破**：单 IP 10 分钟错 5 次锁 30 分钟；全网 1 小时错 300 次全局暂停 1 小时。
+- **多手机支持**：每部手机一个令牌，服务端本机可随时新增、重置或吊销，互不影响。
+- **访问保护**：内置失败次数限制与令牌校验，细节见服务端源码。
 
 ## 系统架构
 
 ```text
-┌────────────────────┐        HMAC 签名请求         ┌──────────────────────────────────────┐
+┌────────────────────┐        签名请求              ┌──────────────────────────────────────┐
 │  BYD远程 APK        │  GET /byd?id=xx&ts=&n=&sign= │  bydkz 服务端（Python 标准库）          │
-│  ├ 控制 / 车况 / 设备 │ ───────────────────────────▶ │  ├ 鉴权：HMAC + nonce + arm 二次确认     │
-│  ├ 设置：地址 + 令牌  │ ◀─────────────────────────── │  ├ 凭据：secrets.enc 解密（AES-256）     │
+│  ├ 控制 / 车况 / 设备 │ ───────────────────────────▶ │  ├ 鉴权与敏感指令二次确认                │
+│  ├ 设置：地址 + 令牌  │ ◀─────────────────────────── │  ├ 凭据：本地加密保存                    │
 │  └ 近场感应前台服务   │        JSON / HTML           │  ├ 协议：WBSK 白盒信封 + AES-128 内层     │
 └────────────────────┘                              │  └ 令牌：tokens.json（多设备）            │
                                                     └───────────────────┬──────────────────┘
@@ -115,14 +115,13 @@ python -m bydkz.cli serve       # 启动 API（默认 8889）
 4. **车况** 页点刷新查看实时车况；**控制** 页测试车控按钮。
 
 <details>
-<summary>⚙️ 可选配置与生产部署（HTTPS、IP 白名单、多手机令牌）</summary>
+<summary>⚙️ 可选配置与生产部署（HTTPS、IP 白名单、多手机）</summary>
 
 - **HTTPS 反代**：域名解析到主机后，用 `server/deploy/Caddyfile`（自动 Let's Encrypt 证书）或 `server/deploy/nginx.conf.example` 反代到 `127.0.0.1:8889`，App 设置页改选 `https://`。
 - **只监听本机**：生产环境把 `bydkz.ini` 的 `host` 改为 `127.0.0.1`，仅经反代对外。
 - **IP 白名单**：`bydkz.ini` 的 `allowed_ips` 填逗号分隔的出口 IP；手机出口 IP 固定时可用。
-- **多手机令牌**：`cd /opt/bydkz && python3 -m bydkz.cli token add phone2`，把新令牌填到第二部手机；`token revoke phone2` 吊销、`token reset phone2` 重置。
-- **二次确认窗口**：`bydkz.ini` 的 `arm_seconds` 默认 120 秒，可调小。
-- **更新车主密码**：重跑 `deploy/install.sh` 并输入新密码（会重新生成 `secrets.enc` 与新令牌，App 里重新填一次令牌）。
+- **多手机**：在服务器执行 `python3 -m bydkz.cli token add <名称>` 生成新令牌，填到第二部手机；吊销/重置等命令见服务端源码说明。
+- **更新车主密码**：重跑 `deploy/install.sh` 并输入新密码，App 里重新填一次新令牌。
 
 </details>
 
@@ -131,7 +130,7 @@ python -m bydkz.cli serve       # 启动 API（默认 8889）
 | 模块 | 技术选型 |
 |---|---|
 | **服务端** | Python 3.8+ 标准库、`http.server`、`urllib`、纯 Python AES-128/256-CBC、WBSK 白盒查表 |
-| **安全** | PBKDF2-HMAC-SHA256 + AES-256-CBC + HMAC-SHA256 保险箱、HMAC 请求签名、nonce 防重放、arm 二次确认 |
+| **安全** | 凭据加密保存、请求签名鉴权、敏感指令二次确认、多设备令牌管理 |
 | **安卓客户端** | Java 17、AppCompat 1.7、Material 1.12、WebView、BluetoothLeScanner、前台服务 |
 | **部署** | systemd、Caddy / Nginx 反代、`install.sh` 交互式加密配置 |
 
@@ -153,12 +152,12 @@ BYDyuancheng-zhu/
 │   │   ├── aes.py               # AES-128/256-CBC（内层业务体）
 │   │   ├── crypto.py            # md5 / sha1Mixed / checkcode
 │   │   ├── client.py            # 官方云接口：登录、车况、车控
-│   │   ├── secrets_vault.py     # secrets.enc 加解密
+│   │   ├── secrets_vault.py     # 本地凭据加解密
 │   │   ├── status_html.py       # ssck1 车况 HTML 页
-│   │   ├── server.py            # 本地 API：鉴权 / arm / 命令表
+│   │   ├── server.py            # 本地 API：鉴权与命令分发
 │   │   └── cli.py               # login/status/ctrl/serve/token ...
 │   ├── deploy/
-│   │   ├── install.sh           # 交互部署：问凭据 → 加密 → 生成令牌 → systemd
+│   │   ├── install.sh           # 交互部署：收集凭据 → 生成配置 → systemd
 │   │   ├── bydkz.service        # systemd 单元
 │   │   ├── Caddyfile            # HTTPS 反代示例
 │   │   └── nginx.conf.example
@@ -167,7 +166,7 @@ BYDyuancheng-zhu/
 └── android/                     # 安卓客户端源码
     ├── app/src/main/java/com/zhugd/bydkz/
     │   ├── MainActivity.java    # 5 个页签：控制 / 车况 / 轨迹 / 设备 / 设置
-    │   ├── Api.java             # HMAC 签名请求 + arm
+    │   ├── Api.java             # 请求签名与接口调用
     │   ├── Prefs.java           # 地址 / 令牌 / 阈值配置
     │   ├── ProximityService.java# 蓝牙近场前台服务
     │   ├── CrashLog.java        # 崩溃/调试日志
@@ -176,40 +175,6 @@ BYDyuancheng-zhu/
 ```
 
 </details>
-
-## 安全与鉴权
-
-### 1. 密钥保险箱
-
-`install.sh` 把手机号、登录密码、控车 PIN 用 `PBKDF2-HMAC-SHA256`（12 万次）派生密钥，`AES-256-CBC` 加密并附 `HMAC-SHA256` 校验，写入 `secrets.enc`；主密钥单独存 `master.key`（0600）。服务启动时解密进内存，`bydkz.ini` 里没有任何明文凭据。
-
-### 2. HMAC 请求签名
-
-每次请求带上时间戳 `ts`、随机串 `n` 和签名 `sign`：
-
-```text
-sign = HMAC_SHA256(token, "id|ts|n")
-```
-
-服务端校验 ±120 秒时间窗与 nonce 一次性，令牌本身不在网络上传输——HTTP 明文下抓包也只能拿到一次性的签名，无法重放或反推令牌。
-
-### 3. 危险指令二次确认
-
-解锁、上电、锁车、后备箱、车窗、空调、熄火、座椅、预约充电等 23 个指令，必须先在 120 秒内调用过 `id=arm`；否则直接返回 `403 need_arm`，指令不会下发到车。App 在每次点控车按钮前自动先发一次 `arm`，用户无感知。
-
-### 4. 令牌生命周期
-
-```bash
-cd /opt/bydkz
-python3 -m bydkz.cli token list            # 查看令牌（需服务器 root）
-python3 -m bydkz.cli token add phone2      # 给第二部手机生成令牌
-python3 -m bydkz.cli token reset phone2    # 重置，旧令牌立即失效
-python3 -m bydkz.cli token revoke phone2   # 手机丢失：先吊销
-python3 -m bydkz.cli token enable phone2   # 恢复
-python3 -m bydkz.cli token rm phone2       # 删除
-```
-
-> 服务端接口速查、命令表（32 个 id）与协议细节见 [server/README.md](server/README.md)；部署与 HTTPS 见 [server/deploy/README.md](server/deploy/README.md)。
 
 ## 参与贡献与交流
 
