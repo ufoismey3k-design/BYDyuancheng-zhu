@@ -133,10 +133,16 @@ class Gateway:
         self.ensure_login()
         return self._with_relogin(lambda: self.client.poll_realtime(vin))
 
+    # 车控回执轮询：参考华为钱包车钥匙文档的超时口径——解闭锁/寻车 4 秒，车窗/后备箱/空调/座椅 15 秒
+    _FAST_CMDS = {api.CMD_LOCK, api.CMD_UNLOCK, api.CMD_FIND_CAR, api.CMD_FLASH}
+
     def cmd_control(self, command: str, params: dict | None = None) -> dict:
         vin = self.ensure_vin()
         self.ensure_login()
-        return self._with_relogin(lambda: self.client.remote_control(vin, command, params))
+        fast = command in self._FAST_CMDS
+        attempts, interval = (5, 0.8) if fast else (12, 1.0)
+        return self._with_relogin(lambda: self.client.remote_control(
+            vin, command, params, attempts=attempts, interval=interval))
 
     def run(self, cmd: str) -> dict:
         cmd = cmd.lower()
