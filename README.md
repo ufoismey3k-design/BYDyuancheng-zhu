@@ -43,6 +43,7 @@
 
 - **常驻通知保活**：前台服务持续扫描已绑定的车辆蓝牙（如 `BYD BLE3`），通知栏实时显示信号强度、当前区域与扫描档位；远处低功耗、靠近自动提速，过阈值后降回省电。
 - **RSSI 阈值自动控车**：信号强于解锁阈值自动解锁（可选“解锁并上电”），弱于锁定阈值自动锁车。
+- **GATT 到达唤醒**：对已绑定车辆发起 `connectGatt(autoConnect)` 白名单直连，车端一广播即自动连接并每 2 秒读一次 RSSI；熄屏扫描被系统节流时也能及时解锁，断开 2 秒后自动重连。
 - **设备按信号排序**：扫描列表从强到弱排列，已绑定标 `✓`、最强候选标 `⭐`，停车场里一堆 BYD 蓝牙也能一眼找到自己的车。
 
 ### 4. 自托管与凭据隔离
@@ -100,7 +101,7 @@ python -m bydkz.cli serve       # 启动 API（默认 8889）
 
 ### 3. 安装 APK
 
-- 直接下载 [releases/bydkz-v1.0.17.apk](releases/bydkz-v1.0.17.apk) 安装；
+- 直接下载 [releases/bydkz-v1.0.18.apk](releases/bydkz-v1.0.18.apk) 安装；
 - 或自行构建：
   ```bash
   cd android
@@ -144,7 +145,7 @@ BYDyuancheng-zhu/
 ├── assets/
 │   └── logo.svg                 # 矢量图标（篆体“宋”）
 ├── releases/
-│   └── bydkz-v1.0.17.apk         # 最新已签名 APK（不含任何密钥/地址）
+│   └── bydkz-v1.0.18.apk         # 最新已签名 APK（不含任何密钥/地址）
 ├── server/                      # 服务端（纯 Python 标准库）
 │   ├── bydkz/
 │   │   ├── wbsk.py              # WBSK 白盒 AES 信封（CN 版外层）

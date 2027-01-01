@@ -7,6 +7,9 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothGatt;
+import android.bluetooth.BluetoothGattCallback;
+import android.bluetooth.BluetoothProfile;
 import android.bluetooth.le.BluetoothLeScanner;
 import android.bluetooth.le.ScanCallback;
 import android.bluetooth.le.ScanFilter;
@@ -88,6 +91,9 @@ public class ProximityService extends Service {
     private volatile long scanTotal = 0L;
     private volatile long scanMatched = 0L;
     private volatile long lastCountLogAt = 0L;
+    // 实验特性：GATT autoConnect 作为“到达唤醒”（硬件白名单连接，不受熄屏扫描节流影响）
+    private volatile BluetoothGatt gatt;
+    private volatile long gattConnectedAt = 0L;
     private final ArrayDeque<long[]> samples = new ArrayDeque<>(); // [ts, rssi]
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -153,6 +159,11 @@ public class ProximityService extends Service {
             CrashLog.log(this, "svc", "startScan fail: " + Log.getStackTraceString(t));
             updateNotification("启动扫描失败，详见日志");
         }
+        try {
+            armGatt();
+        } catch (Throwable t) {
+            CrashLog.log(this, "gatt", "arm fail: " + Log.getStackTraceString(t));
+        }
         return START_STICKY;
     }
 
@@ -162,8 +173,9 @@ public class ProximityService extends Service {
                 int st = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1);
                 if (st == BluetoothAdapter.STATE_ON) {
                     CrashLog.log(ProximityService.this, "svc", "bt on -> rescan");
-                    handler.post(() -> startScan(true));
+                    handler.post(() -> { startScan(true); armGatt(); });
                 } else if (st == BluetoothAdapter.STATE_OFF) {
+                    closeGatt();
                     updateNotification("蓝牙已关闭，等待开启…");
                 }
             }
@@ -282,8 +294,11 @@ public class ProximityService extends Service {
         String bound = prefs.deviceMac();
         if (bound == null || bound.isEmpty() || !bound.equalsIgnoreCase(mac)) return;
         scanMatched++;
-        long now = System.currentTimeMillis();
-        int rssi = r.getRssi();
+        processRssi(r.getRssi(), System.currentTimeMillis(), "scan");
+    }
+
+    /** 统一的 RSSI 处理：扫描回调与 GATT readRemoteRssi 共用。 */
+    private void processRssi(int rssi, long now, String source) {
         lastRssi = rssi;
         lastSeenAt = now;
 
@@ -303,7 +318,7 @@ public class ProximityService extends Service {
             weakSince = 0L;
         }
 
-        // 靠近解锁：3 秒窗口内至少 2 次采样达到阈值
+        // 靠近解锁：窗口内至少 2 次采样达到阈值
         if (rssi >= unlockTh && state != 1 && cooldownOk
                 && !unlockInFlight && now >= nextUnlockTryAt) {
             int hits = 0;
@@ -312,7 +327,7 @@ public class ProximityService extends Service {
                     if (s[0] >= now - UNLOCK_CONFIRM_WINDOW_MS && s[1] >= unlockTh) hits++;
                 }
             }
-            if (hits >= 2) startUnlock("靠近解锁");
+            if (hits >= 2) startUnlock(source.equals("gatt") ? "靠近解锁(gatt)" : "靠近解锁");
         }
 
         // 远离锁车：RSSI 持续低于锁定阈值
@@ -321,15 +336,89 @@ public class ProximityService extends Service {
             startLock("远离锁车");
         }
 
-        // 诊断轨迹：最多每 10 秒记一条，便于事后从 proximity.log 复盘信号变化
+        // 诊断轨迹：最多每 10 秒记一条
         if (now - lastTraceAt > 10000L) {
             lastTraceAt = now;
-            CrashLog.log(this, "rssi", "rssi=" + rssi + " state=" + state
+            CrashLog.log(this, "rssi", "src=" + source + " rssi=" + rssi + " state=" + state
                     + " weakMs=" + (weakSince > 0 ? now - weakSince : 0) + " mode=" + modeName(currentMode));
         }
 
         maybeAdjustScanMode(now);
         refreshNotification();
+    }
+
+    // ---------------- GATT autoConnect（实验） ----------------
+
+    private final Runnable rssiPollRun = new Runnable() {
+        @Override public void run() {
+            try {
+                BluetoothGatt g = gatt;
+                if (g != null && gattConnectedAt > 0L) {
+                    boolean ok = g.readRemoteRssi();
+                    if (!ok) CrashLog.log(ProximityService.this, "gatt", "readRemoteRssi returned false");
+                }
+            } catch (Throwable t) {
+                CrashLog.log(ProximityService.this, "gatt", "poll fail: " + t);
+            }
+            handler.postDelayed(this, 2000);
+        }
+    };
+
+    private final BluetoothGattCallback gattCallback = new BluetoothGattCallback() {
+        @Override public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
+            CrashLog.log(ProximityService.this, "gatt", "state=" + newState + " status=" + status);
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                gattConnectedAt = System.currentTimeMillis();
+                handler.removeCallbacks(rssiPollRun);
+                handler.post(rssiPollRun);
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                handler.removeCallbacks(rssiPollRun);
+                gattConnectedAt = 0L;
+                try { g.close(); } catch (Throwable ignored) { }
+                if (gatt == g) gatt = null;
+                if (prefs != null && prefs.proximityOn()) {
+                    handler.postDelayed(() -> { if (prefs != null && prefs.proximityOn()) armGatt(); }, 2000);
+                }
+            }
+        }
+
+        @Override public void onReadRemoteRssi(BluetoothGatt g, int rssi, int status) {
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                CrashLog.log(ProximityService.this, "gatt", "rssi=" + rssi);
+                processRssi(rssi, System.currentTimeMillis(), "gatt");
+            } else {
+                CrashLog.log(ProximityService.this, "gatt", "readRssi status=" + status);
+            }
+        }
+    };
+
+    /** 用 autoConnect 挂起一个 GATT 连接请求：车端广播出现时由控制器自动连接（不受扫描节流）。 */
+    private void armGatt() {
+        if (prefs == null) return;
+        String mac = prefs.deviceMac();
+        if (mac == null || mac.isEmpty()) return;
+        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        if (adapter == null || !adapter.isEnabled()) return;
+        if (gatt != null) return;
+        try {
+            BluetoothDevice dev = adapter.getRemoteDevice(mac);
+            gatt = dev.connectGatt(this, true, gattCallback, BluetoothDevice.TRANSPORT_LE);
+            CrashLog.log(this, "gatt", "autoConnect armed " + mac);
+        } catch (Throwable t) {
+            CrashLog.log(this, "gatt", "arm fail: " + Log.getStackTraceString(t));
+            gatt = null;
+        }
+    }
+
+    private void closeGatt() {
+        handler.removeCallbacks(rssiPollRun);
+        gattConnectedAt = 0L;
+        BluetoothGatt g = gatt;
+        gatt = null;
+        if (g != null) {
+            try { g.disconnect(); } catch (Throwable ignored) { }
+            try { g.close(); } catch (Throwable ignored) { }
+        }
     }
 
     private void startUnlock(String label) {
@@ -502,6 +591,7 @@ public class ProximityService extends Service {
             btReceiver = null;
         }
         stopScan();
+        closeGatt();
         exec.shutdownNow();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         super.onDestroy();
