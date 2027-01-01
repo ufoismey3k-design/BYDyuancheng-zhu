@@ -682,7 +682,7 @@ public class MainActivity extends AppCompatActivity {
             }
         });
         c1.addView(swProx);
-        c1.addView(hint("后台将启动常驻保活服务，识别到蓝牙后自动执行指令（需要绑定车辆蓝牙）。"));
+        c1.addView(hint("后台常驻前台服务：远处节能扫描，靠近时自动提速、过阈值后降回省电；识别到蓝牙后自动执行指令（需先绑定车辆蓝牙）。"));
         root.addView(c1);
 
         root.addView(section("操作冷却间隔"));

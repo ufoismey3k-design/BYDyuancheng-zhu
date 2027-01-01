@@ -41,7 +41,7 @@
 
 ### 3. 蓝牙近场无感解锁
 
-- **常驻通知保活**：前台服务持续扫描已绑定的车辆蓝牙（如 `BYD BLE3`），通知栏实时显示信号强度与当前区域。
+- **常驻通知保活**：前台服务持续扫描已绑定的车辆蓝牙（如 `BYD BLE3`），通知栏实时显示信号强度、当前区域与扫描档位；远处低功耗、靠近自动提速，过阈值后降回省电。
 - **RSSI 阈值自动控车**：信号强于解锁阈值自动解锁（可选“解锁并上电”），弱于锁定阈值自动锁车。
 - **设备按信号排序**：扫描列表从强到弱排列，已绑定标 `✓`、最强候选标 `⭐`，停车场里一堆 BYD 蓝牙也能一眼找到自己的车。
 
@@ -100,7 +100,7 @@ python -m bydkz.cli serve       # 启动 API（默认 8889）
 
 ### 3. 安装 APK
 
-- 直接下载 [releases/bydkz-v1.0.8.apk](releases/bydkz-v1.0.8.apk) 安装；
+- 直接下载 [releases/bydkz-v1.0.9.apk](releases/bydkz-v1.0.9.apk) 安装；
 - 或自行构建：
   ```bash
   cd android
@@ -144,7 +144,7 @@ BYDyuancheng-zhu/
 ├── assets/
 │   └── logo.svg                 # 矢量图标（篆体“宋”）
 ├── releases/
-│   └── bydkz-v1.0.8.apk         # 最新已签名 APK（不含任何密钥/地址）
+│   └── bydkz-v1.0.9.apk         # 最新已签名 APK（不含任何密钥/地址）
 ├── server/                      # 服务端（纯 Python 标准库）
 │   ├── bydkz/
 │   │   ├── wbsk.py              # WBSK 白盒 AES 信封（CN 版外层）

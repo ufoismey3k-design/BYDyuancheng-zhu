@@ -12,8 +12,10 @@ import android.bluetooth.le.ScanCallback;
 import android.bluetooth.le.ScanFilter;
 import android.bluetooth.le.ScanResult;
 import android.bluetooth.le.ScanSettings;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -23,23 +25,53 @@ import android.util.Log;
 
 import androidx.core.app.NotificationCompat;
 
+import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * 蓝牙近场感应前台服务：
- * 持续扫描已绑定的车辆蓝牙，按 RSSI 判断“靠近解锁 / 远离锁车”。
+ * 蓝牙近场感应前台服务：持续扫描已绑定的车辆蓝牙，按 RSSI 判断“靠近解锁 / 远离锁车”。
+ *
+ * 省电策略（自适应占空比，参照 AOSP ScanManager 默认窗口）：
+ *   - 远处/未知：SCAN_MODE_LOW_POWER（约 10% 占空比，熄屏约 5%），只在收到车辆广播时回调
+ *   - 刚看到车辆（12 秒内）：SCAN_MODE_BALANCED（约 25%），更快更新 RSSI
+ *   - 接近解锁阈值（unlockTh-8 以内）：短时 SCAN_MODE_LOW_LATENCY，过阈值后立刻降回 LOW_POWER
+ *   - 解锁后（驻留）：LOW_POWER 守候离开；连续低于锁定阈值 4 秒，或 20 秒没扫到 → 锁车
+ *
+ * 去抖：解锁需 3 秒内 ≥2 次采样达到阈值；锁车需持续弱信号或长时间无信号，避免边界反复解闭锁。
+ * 可靠性：蓝牙开关广播、扫描失败退避重试、每 10 分钟重启扫描（防个别系统静默停扫）、指令失败重试。
  */
 public class ProximityService extends Service {
     private static final String TAG = "BydkzProximity";
     private static final String CH = "bydkz_prox";
     private static final int NOTI_ID = 1001;
 
+    /** 解锁去抖窗口：窗口内至少 2 次采样 >= 解锁阈值。 */
+    private static final long UNLOCK_CONFIRM_WINDOW_MS = 3000;
+    /** 锁车确认：RSSI 连续 <= 锁定阈值 的持续时间。 */
+    private static final long LOCK_CONFIRM_MS = 4000;
+    /** 解锁后多久完全扫不到车辆就判定离开。 */
+    private static final long LEAVE_TIMEOUT_MS = 20000;
+    /** 看到车辆信号后保持较高扫描频率的时长。 */
+    private static final long APPROACH_HOLD_MS = 12000;
+    /** 接近阈值时提前进入高频扫描的余量（dBm）。 */
+    private static final int NEAR_BOOST_MARGIN = 8;
+    /** 每 10 分钟重启一次扫描，防止个别 ROM 在后台静默停扫。 */
+    private static final long KEEPALIVE_RESTART_MS = 10 * 60 * 1000L;
+    /** 控车指令失败后的重试间隔。 */
+    private static final long RETRY_DELAY_MS = 12000;
+    /** 启动后若一直没信号，多久才允许“靠近解锁”（避免刚开开关就误触发）。 */
+    private static final long ARM_DELAY_MS = 8000;
+
     private Prefs prefs;
     private BluetoothLeScanner scanner;
     private ScanCallback callback;
+    private boolean scanning = false;
+    private int currentMode = -1;
+    private long scanStartedAt = 0L;
+    private long lastStartAttemptAt = 0L;
     private final ExecutorService exec = Executors.newSingleThreadExecutor();
     private PowerManager.WakeLock wakeLock;
 
@@ -47,11 +79,26 @@ public class ProximityService extends Service {
     private volatile long lastSeenAt = 0L;
     private volatile long lastOpAt = 0L;
     private volatile int state = 0; // 0 未知 1 已靠近(解锁) 2 已远离(锁定)
-    private final Handler ticker = new Handler(Looper.getMainLooper());
+    private volatile boolean armedForUnlock = false;
+    private volatile boolean unlockInFlight = false;
+    private volatile boolean lockInFlight = false;
+    private volatile long nextUnlockTryAt = 0L;
+    private volatile long nextLockTryAt = 0L;
+    private volatile long weakSince = 0L;
+    private final long svcStartedAt = System.currentTimeMillis();
+    private final ArrayDeque<long[]> samples = new ArrayDeque<>(); // [ts, rssi]
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private BroadcastReceiver btReceiver;
+
     private final Runnable tickRun = new Runnable() {
         @Override public void run() {
-            refreshNotification();
-            ticker.postDelayed(this, 2000);
+            try {
+                tick();
+            } catch (Throwable t) {
+                CrashLog.log(ProximityService.this, "svc", "tick fail: " + Log.getStackTraceString(t));
+            }
+            handler.postDelayed(this, 2000);
         }
     };
 
@@ -70,6 +117,7 @@ public class ProximityService extends Service {
                 wakeLock.setReferenceCounted(false);
                 wakeLock.acquire();
             }
+            registerBtReceiver();
         } catch (Throwable t) {
             CrashLog.log(this, "svc", "onCreate fail: " + Log.getStackTraceString(t));
             Log.w(TAG, "onCreate failed", t);
@@ -81,10 +129,10 @@ public class ProximityService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         CrashLog.log(this, "svc", "onStartCommand prefs=" + (prefs != null));
         if (prefs == null) { stopSelf(); return START_NOT_STICKY; }
-        ticker.removeCallbacks(tickRun);
-        ticker.post(tickRun);
+        handler.removeCallbacks(tickRun);
+        handler.post(tickRun);
         try {
-            startScan();
+            startScan(true);
         } catch (Throwable t) {
             CrashLog.log(this, "svc", "startScan fail: " + Log.getStackTraceString(t));
             updateNotification("启动扫描失败，详见日志");
@@ -92,14 +140,60 @@ public class ProximityService extends Service {
         return START_STICKY;
     }
 
-    private void startScan() {
-        stopScan();
+    private void registerBtReceiver() {
+        btReceiver = new BroadcastReceiver() {
+            @Override public void onReceive(Context context, Intent intent) {
+                int st = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1);
+                if (st == BluetoothAdapter.STATE_ON) {
+                    CrashLog.log(ProximityService.this, "svc", "bt on -> rescan");
+                    handler.post(() -> startScan(true));
+                } else if (st == BluetoothAdapter.STATE_OFF) {
+                    updateNotification("蓝牙已关闭，等待开启…");
+                }
+            }
+        };
+        IntentFilter f = new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(btReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(btReceiver, f);
+    }
+
+    /** 根据当前距离/状态选择扫描模式：远处低功耗，临门短时高频。 */
+    private int desiredScanMode(long now) {
+        int unlockTh = prefs.unlockTh();
+        boolean recent = lastSeenAt > 0 && now - lastSeenAt <= APPROACH_HOLD_MS;
+        if (state == 1) return ScanSettings.SCAN_MODE_LOW_POWER; // 已解锁：低频守候离开
+        if (recent && lastRssi >= unlockTh - NEAR_BOOST_MARGIN) return ScanSettings.SCAN_MODE_LOW_LATENCY;
+        if (recent) return ScanSettings.SCAN_MODE_BALANCED;
+        return ScanSettings.SCAN_MODE_LOW_POWER;
+    }
+
+    private static String modeName(int mode) {
+        switch (mode) {
+            case ScanSettings.SCAN_MODE_LOW_LATENCY: return "高频";
+            case ScanSettings.SCAN_MODE_BALANCED: return "中频";
+            default: return "节能";
+        }
+    }
+
+    private void startScan(boolean force) {
+        if (prefs == null) return;
         String mac = prefs.deviceMac();
+        if (mac == null || mac.isEmpty()) {
+            stopScan();
+            updateNotification("请先在设备页绑定车辆蓝牙");
+            return;
+        }
         BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
         if (adapter == null || !adapter.isEnabled()) {
+            stopScan();
             updateNotification("蓝牙未开启，等待重试…");
             return;
         }
+        long now = System.currentTimeMillis();
+        int mode = desiredScanMode(now);
+        if (!force && scanning && mode == currentMode) return;
+        lastStartAttemptAt = now;
+        stopScan();
         try {
             scanner = adapter.getBluetoothLeScanner();
         } catch (SecurityException e) {
@@ -108,12 +202,13 @@ public class ProximityService extends Service {
         }
         if (scanner == null) return;
         ScanSettings settings = new ScanSettings.Builder()
-                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .setScanMode(mode)
+                .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+                .setReportDelay(0)
                 .build();
-        List<ScanFilter> filters = Collections.emptyList();
-        if (mac != null && !mac.isEmpty()) {
-            filters = Collections.singletonList(new ScanFilter.Builder().setDeviceAddress(mac).build());
-        }
+        // 非空 MAC 过滤：既只接收目标车辆，也满足熄屏时系统只保留带过滤扫描的要求
+        List<ScanFilter> filters = Collections.singletonList(
+                new ScanFilter.Builder().setDeviceAddress(mac).build());
         callback = new ScanCallback() {
             @Override
             public void onScanResult(int callbackType, ScanResult result) {
@@ -122,14 +217,25 @@ public class ProximityService extends Service {
             @Override
             public void onScanFailed(int errorCode) {
                 CrashLog.log(ProximityService.this, "svc", "onScanFailed " + errorCode);
-                updateNotification("蓝牙扫描失败（错误码 " + errorCode + "），请重开开关");
+                scanning = false;
+                updateNotification("蓝牙扫描失败（错误码 " + errorCode + "），5 秒后重试");
+                handler.postDelayed(() -> startScan(true), 5000);
             }
         };
         try {
             scanner.startScan(filters, settings, callback);
-            Log.i(TAG, "BLE scan started filter=" + mac);
+            scanning = true;
+            currentMode = mode;
+            scanStartedAt = now;
+            Log.i(TAG, "BLE scan started mode=" + modeName(mode) + " filter=" + mac);
+            CrashLog.log(this, "svc", "scan start mode=" + modeName(mode));
         } catch (SecurityException e) {
+            scanning = false;
             updateNotification("缺少蓝牙扫描权限");
+        } catch (Throwable t) {
+            scanning = false;
+            CrashLog.log(this, "svc", "startScan fail: " + Log.getStackTraceString(t));
+            handler.postDelayed(() -> startScan(true), 5000);
         }
     }
 
@@ -139,6 +245,8 @@ public class ProximityService extends Service {
         }
         scanner = null;
         callback = null;
+        scanning = false;
+        currentMode = -1;
     }
 
     private void handleResult(ScanResult r) {
@@ -154,51 +262,161 @@ public class ProximityService extends Service {
         String mac = dev.getAddress();
         String bound = prefs.deviceMac();
         if (bound == null || bound.isEmpty() || !bound.equalsIgnoreCase(mac)) return;
+        long now = System.currentTimeMillis();
         int rssi = r.getRssi();
         lastRssi = rssi;
-        lastSeenAt = System.currentTimeMillis();
-        long now = lastSeenAt;
+        lastSeenAt = now;
+
+        synchronized (samples) {
+            samples.addLast(new long[]{now, rssi});
+            while (!samples.isEmpty() && now - samples.peekFirst()[0] > 10000) samples.pollFirst();
+        }
+
         int unlockTh = prefs.unlockTh();
         int lockTh = prefs.lockTh();
         boolean cooldownOk = now - lastOpAt > prefs.cooldown() * 1000L;
-        if (rssi >= unlockTh && state != 1 && cooldownOk) {
-            state = 1;
-            lastOpAt = now;
-            String cmd = prefs.unlockWithPower() ? "jssd" : "jscm";
-            sendCommand(cmd, "靠近解锁");
-        } else if (rssi <= lockTh && state != 2 && cooldownOk) {
-            state = 2;
-            lastOpAt = now;
-            sendCommand("sdcm", "远离锁车");
+
+        // 只有见过“远离/无信号”之后才允许解锁，避免刚打开开关（人已在车旁）就误触发
+        if (rssi <= lockTh) armedForUnlock = true;
+
+        // 连续弱信号计时
+        if (rssi <= lockTh) {
+            if (weakSince == 0L) weakSince = now;
+        } else {
+            weakSince = 0L;
+        }
+
+        // 靠近解锁：3 秒窗口内至少 2 次采样达到阈值
+        if (rssi >= unlockTh && state != 1 && armedForUnlock && cooldownOk
+                && !unlockInFlight && now >= nextUnlockTryAt) {
+            int hits = 0;
+            synchronized (samples) {
+                for (long[] s : samples) {
+                    if (s[0] >= now - UNLOCK_CONFIRM_WINDOW_MS && s[1] >= unlockTh) hits++;
+                }
+            }
+            if (hits >= 2) startUnlock("靠近解锁");
+        }
+
+        // 远离锁车：RSSI 持续低于锁定阈值
+        if (state == 1 && !lockInFlight && cooldownOk && now >= nextLockTryAt
+                && weakSince > 0 && now - weakSince >= LOCK_CONFIRM_MS) {
+            startLock("远离锁车");
+        }
+
+        maybeAdjustScanMode(now);
+        refreshNotification();
+    }
+
+    private void startUnlock(String label) {
+        unlockInFlight = true;
+        lastOpAt = System.currentTimeMillis();
+        String cmd = prefs.unlockWithPower() ? "jssd" : "jscm";
+        sendCommand(cmd, label, true);
+    }
+
+    private void startLock(String label) {
+        lockInFlight = true;
+        lastOpAt = System.currentTimeMillis();
+        sendCommand("sdcm", label, false);
+    }
+
+    private void sendCommand(String id, String label, boolean unlockAction) {
+        exec.execute(() -> {
+            boolean ok = false;
+            String msg = "";
+            try {
+                Api.Resp r = Api.cmd(prefs, id);
+                ok = r.ok();
+                msg = r.msg();
+            } catch (Exception e) {
+                msg = e.getMessage() == null ? "网络失败" : e.getMessage();
+            }
+            final boolean fok = ok;
+            final String fmsg = msg;
+            handler.post(() -> onCommandDone(id, label, unlockAction, fok, fmsg));
+        });
+    }
+
+    private void onCommandDone(String id, String label, boolean unlockAction, boolean ok, String msg) {
+        long now = System.currentTimeMillis();
+        CrashLog.log(this, "svc", label + " " + id + " -> " + (ok ? "ok" : ("fail " + msg)));
+        if (unlockAction) {
+            unlockInFlight = false;
+            if (ok) {
+                state = 1;
+                armedForUnlock = false;
+                weakSince = 0L;
+                nextLockTryAt = 0L;
+                nextUnlockTryAt = 0L;
+            } else {
+                nextUnlockTryAt = now + RETRY_DELAY_MS;
+            }
+        } else {
+            lockInFlight = false;
+            if (ok) {
+                state = 2;
+                weakSince = 0L;
+                nextUnlockTryAt = 0L;
+                nextLockTryAt = 0L;
+            } else {
+                nextLockTryAt = now + RETRY_DELAY_MS;
+            }
+        }
+        updateNotification(label + "：" + (ok ? "成功" : "失败 " + msg));
+        maybeAdjustScanMode(now);
+    }
+
+    private void maybeAdjustScanMode(long now) {
+        if (!scanning || prefs == null) return;
+        int want = desiredScanMode(now);
+        if (want != currentMode) startScan(true);
+    }
+
+    /** 每 2 秒执行一次：通知刷新、离开判定、看门狗。 */
+    private void tick() {
+        long now = System.currentTimeMillis();
+        if (prefs == null) return;
+
+        // 启动后一直没看到车 → 允许解锁判定
+        if (!armedForUnlock && (lastSeenAt == 0L ? now - svcStartedAt >= ARM_DELAY_MS : now - lastSeenAt > ARM_DELAY_MS)) {
+            armedForUnlock = true;
+        }
+
+        // 解锁后长时间扫不到 → 判定离开并锁车
+        if (state == 1 && !lockInFlight && lastSeenAt > 0
+                && now - lastSeenAt > LEAVE_TIMEOUT_MS
+                && now - lastOpAt > prefs.cooldown() * 1000L && now >= nextLockTryAt) {
+            startLock("离开锁车");
+        }
+
+        // 看门狗：扫描掉了就重来；每 10 分钟主动重启一次
+        if (prefs.deviceMac() != null && !prefs.deviceMac().isEmpty()) {
+            if (!scanning) {
+                if (now - lastStartAttemptAt > 5000) startScan(true);
+            } else if (now - scanStartedAt > KEEPALIVE_RESTART_MS) {
+                startScan(true);
+            } else {
+                maybeAdjustScanMode(now);
+            }
         }
         refreshNotification();
     }
 
-    /** 通知栏文案：有信号时显示 dBm + 当前区域；超过 5 秒没扫到就显示“搜索中”。 */
+    /** 通知栏文案：有信号时显示 dBm + 区域 + 扫描档位；超过 5 秒没扫到就显示“搜索中”。 */
     private void refreshNotification() {
         long now = System.currentTimeMillis();
         int unlockTh = prefs.unlockTh();
         int lockTh = prefs.lockTh();
+        String mode = scanning ? modeName(currentMode) : "未扫描";
         if (lastSeenAt == 0 || now - lastSeenAt > 5000) {
             String extra = lastRssi > -127 ? "（上次 " + lastRssi + " dBm）" : "";
-            updateNotification("正在搜索车辆蓝牙…" + extra);
+            updateNotification("正在搜索车辆蓝牙…" + extra + " · " + mode);
             return;
         }
         String zone = lastRssi >= unlockTh ? "已进入解锁范围" : (lastRssi <= lockTh ? "已离开锁定范围" : "缓冲区间");
-        updateNotification(String.format("信号 %d dBm · %s · 解锁≥%d 锁定≤%d", lastRssi, zone, unlockTh, lockTh));
-    }
-
-    private void sendCommand(String id, String label) {
-        exec.execute(() -> {
-            try {
-                Api.Resp r = Api.cmd(prefs, id);
-                Log.i(TAG, label + " " + id + " -> " + r.httpCode + " " + r.msg());
-                updateNotification(label + "：" + (r.ok() ? "成功" : "失败 " + r.msg()));
-            } catch (Exception e) {
-                Log.w(TAG, label + " failed", e);
-                updateNotification(label + "：网络失败");
-            }
-        });
+        updateNotification(String.format("信号 %d dBm · %s · %s扫描 · 解锁≥%d 锁定≤%d",
+                lastRssi, zone, mode, unlockTh, lockTh));
     }
 
     private void createChannel() {
@@ -230,7 +448,11 @@ public class ProximityService extends Service {
 
     @Override
     public void onDestroy() {
-        ticker.removeCallbacks(tickRun);
+        handler.removeCallbacksAndMessages(null);
+        if (btReceiver != null) {
+            try { unregisterReceiver(btReceiver); } catch (Exception ignored) { }
+            btReceiver = null;
+        }
         stopScan();
         exec.shutdownNow();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
