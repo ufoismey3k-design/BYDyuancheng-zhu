@@ -391,8 +391,13 @@ def render_status_html(d: dict, meta: dict | None = None) -> str:
 # ---------------------------------------------------------------- 定位页 gps1
 
 def render_gps_html(gps: dict, meta: dict | None = None, address: str = "", map_png_b64: str = "",
-                    refresh_url: str = "", amap_uri: str = "", has_key: bool = False) -> str:
-    """gps1：把车辆定位渲染成手机友好的 HTML 页面（高德静态地图 + 逆地理地址）。"""
+                    refresh_url: str = "", amap_uri: str = "", has_key: bool = False,
+                    osm: dict | None = None) -> str:
+    """gps1：把车辆定位渲染成手机友好的 HTML 页面。
+
+    有高德 key：高德静态地图 + 逆地理中文地址；
+    无 key：免 key 兜底（CARTO/OSM 瓦片拼的简易地图）+ 经纬度 + 高德打开链接。
+    """
     if not isinstance(gps, dict):
         gps = {}
     meta = meta or {}
@@ -418,20 +423,37 @@ def render_gps_html(gps: dict, meta: dict | None = None, address: str = "", map_
     model = str(meta.get("model") or "").strip()
     plate = str(meta.get("plate") or "").strip()
     vin = str(meta.get("vin") or "").strip()
-    meta_bits = [x for x in (model, plate) if x]
-    meta_line = " · ".join(meta_bits)
+    meta_line = " · ".join([x for x in (model, plate) if x])
     vin_line = f"VIN {vin}" if vin else ""
 
+    map_html = ""
     if map_png_b64:
         map_html = (f'<a href="{_esc(amap_uri)}" target="_blank" rel="noopener" class="map">'
                     f'<img src="data:image/png;base64,{map_png_b64}" alt="车辆位置地图" /></a>'
-                    f'<div class="map-tip">点击地图可在高德地图中打开</div>')
+                    f'<div class="map-tip">高德地图 · 点击可在高德地图中打开</div>')
+    elif osm and osm.get("ok") and osm.get("tiles"):
+        span = int(osm.get("span") or 3)
+        cells = []
+        for t in osm["tiles"]:
+            if not t.get("b64"):
+                continue
+            col = int(t.get("dx", 0)) + 1 + 1
+            row = int(t.get("dy", 0)) + 1 + 1
+            cells.append(f'<img src="data:image/png;base64,{t["b64"]}" style="grid-column:{col};grid-row:{row}" alt="" />')
+        grid = (f'<div class="tilegrid" style="grid-template-columns:repeat({span},1fr);grid-template-rows:repeat({span},1fr)">'
+                + "".join(cells) + '</div>')
+        pin = (f'<div class="pin" style="left:{osm.get("left_pct", 50)}%;top:{osm.get("top_pct", 50)}%"></div>')
+        map_html = (f'<a href="{_esc(amap_uri)}" target="_blank" rel="noopener" class="tilemap">'
+                    + grid + pin + '</a>'
+                    + '<div class="map-tip">简易地图 © OpenStreetMap contributors · © CARTO（未配置高德 key）<br>'
+                    + '管理员可在服务器执行 <b>python3 -m bydkz.cli amap 你的key</b> 启用高德地图与中文地址</div>')
     else:
         if has_key:
-            map_html = '<div class="nomap">地图暂时加载失败（高德接口不可用或配额用尽）</div>'
+            map_html = '<div class="nomap">地图暂时加载失败（高德接口不可用或配额用尽），可点击下方按钮在高德地图中查看。</div>'
         else:
-            map_html = ('<div class="nomap">未配置高德地图 key：在服务端 bydkz.ini 的 [server] 里填 '
-                        '<b>amap_key</b>（高德开放平台「Web服务」key）后重启服务，即可显示地图与地址。</div>')
+            map_html = ('<div class="nomap">未配置高德地图 key：仍可查看下方经纬度并点「在高德地图打开」。<br>'
+                        '如需显示地图与中文地址，请服务器管理员在高德开放平台申请「Web服务」key，'
+                        '并在主机上执行：<b>python3 -m bydkz.cli amap 你的key</b>（仅服务器本机可执行，不经过公网）。</div>')
 
     refresh_html = f'<a class="btn" href="{_esc(refresh_url)}">🔄 刷新定位</a>' if refresh_url else ""
     open_html = f'<a class="btn primary" href="{_esc(amap_uri)}" target="_blank" rel="noopener">📍 在高德地图打开</a>' if amap_uri else ""
@@ -452,13 +474,17 @@ def render_gps_html(gps: dict, meta: dict | None = None, address: str = "", map_
     {_row("GPS 时间", when)}
     {_row("定位状态", "有定位" if has_fix else "无定位")}
   </div>
-  <div class="foot">定位来自车辆实时接口 · 地图/地址来自高德 · 仅本页可见</div>
+  <div class="foot">定位来自车辆实时接口 · 仅本页可见</div>
 </div>"""
     css = _CSS + """
 .map{display:block;border-radius:16px;overflow:hidden;box-shadow:0 2px 8px rgba(31,27,46,.08);background:#fff}
 .map img{display:block;width:100%;height:auto}
-.map-tip{font-size:11px;color:#a7a2bd;text-align:center;margin-top:6px}
-.nomap{background:#fff;border-radius:16px;padding:18px 14px;color:#6e6985;font-size:13px;line-height:1.7;box-shadow:0 2px 8px rgba(31,27,46,.05)}
+.tilemap{position:relative;display:block;width:100%;aspect-ratio:1/1;border-radius:16px;overflow:hidden;background:#e8e6f0;box-shadow:0 2px 8px rgba(31,27,46,.08)}
+.tilegrid{position:absolute;inset:0;display:grid;width:100%;height:100%}
+.tilegrid img{width:100%;height:100%;display:block;object-fit:cover}
+.pin{position:absolute;width:16px;height:16px;margin:-8px 0 0 -8px;border-radius:50%;background:#6A4DF0;border:3px solid #fff;box-shadow:0 0 0 6px rgba(106,77,240,.25),0 2px 8px rgba(0,0,0,.35)}
+.map-tip{font-size:11px;color:#a7a2bd;text-align:center;margin-top:6px;line-height:1.6}
+.nomap{background:#fff;border-radius:16px;padding:18px 14px;color:#6e6985;font-size:13px;line-height:1.8;box-shadow:0 2px 8px rgba(31,27,46,.05)}
 .actions{display:flex;gap:10px;margin-top:12px}
 .actions .btn{flex:1;display:block;text-align:center;padding:11px 10px;border-radius:14px;font-size:14px;font-weight:600;background:#fff;color:#5b3df5;box-shadow:0 2px 8px rgba(31,27,46,.06);text-decoration:none}
 .actions .btn.primary{background:linear-gradient(135deg,#6a4df0,#8f7bff);color:#fff}

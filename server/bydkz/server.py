@@ -501,11 +501,17 @@ class Handler(BaseHTTPRequestHandler):
                     address = rg.get("address", "") if isinstance(rg, dict) else ""
                     png = geo.amap_static_png(lat, lon, key)
                 uri = geo.amap_uri(lat, lon, "我的车") if (lat is not None and lon is not None) else ""
+                osm = None
+                if not png and lat is not None and lon is not None:
+                    try:
+                        osm = geo.osm_fallback_tiles(lat, lon)
+                    except Exception:  # noqa: BLE001
+                        osm = None
                 page = render_gps_html(
                     data, meta, address=address,
                     map_png_b64=base64.b64encode(png).decode("ascii") if png else "",
                     refresh_url=self._signed_path("gps1"),
-                    amap_uri=uri, has_key=bool(key),
+                    amap_uri=uri, has_key=bool(key), osm=osm,
                 ).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")

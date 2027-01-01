@@ -24,5 +24,6 @@ sign_key =                # 单令牌回退用；正常走 tokens.json
 allow_raw = 0
 arm_seconds = 120         # 危险指令二次确认窗口(秒)
 allowed_ips =
-# 可选：高德开放平台「Web服务」key，用于 gps1 定位页（静态地图+逆地理地址）
+# 可选：高德开放平台「Web服务」key，用于 gps1 定位页（静态地图+逆地理地址）；留空则用免 key 简易地图
+# 设置方式：python3 -m bydkz.cli amap <key>（或环境变量 BYDKZ_AMAP_KEY）
 amap_key =

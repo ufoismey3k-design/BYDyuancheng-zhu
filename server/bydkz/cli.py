@@ -119,7 +119,7 @@ def load_config(path: str = INI_PATH) -> tuple[BydConfig, dict]:
         "arm_seconds": int((s.get("arm_seconds") or "120").strip() or 120),
         "vin": g("vin"),
         "tokens": _load_tokens(os.path.join(base_dir, "tokens.json")),
-        "amap_key": (s.get("amap_key") or "").strip(),
+        "amap_key": (os.environ.get("BYDKZ_AMAP_KEY") or s.get("amap_key") or "").strip(),
     }
     return cfg, server_opts
 
@@ -141,6 +141,42 @@ def _save_tokens(path: str, tokens: list) -> None:
         json.dump(tokens, f, ensure_ascii=False, indent=1)
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
+
+
+def amap_cli(args: list[str]) -> int:
+    """设置/清除高德 Web 服务 key（写入 bydkz.ini 的 [server] amap_key，仅服务器本机执行）。"""
+    import re as _re
+
+    key = (args[0].strip() if args else "")
+    if key in ("-h", "--help", "help"):
+        print("用法: python3 -m bydkz.cli amap <高德Web服务key>   设置定位页高德 key")
+        print("      python3 -m bydkz.cli amap clear              清除（回到免 key 简易地图）")
+        print("      python3 -m bydkz.cli amap show               查看当前配置（脱敏）")
+        return 0
+    path = os.path.abspath(INI_PATH)
+    if not os.path.isfile(path):
+        print(f"找不到配置文件: {path}")
+        return 1
+    text = open(path, encoding="utf-8").read()
+    if key == "show":
+        m = _re.search(r"(?m)^amap_key\s*=\s*(.*)$", text)
+        cur = (m.group(1).strip() if m else "")
+        print("amap_key = " + (cur[:4] + "…" + cur[-4:] if len(cur) > 10 else ("(未设置)" if not cur else cur)))
+        return 0
+    if key == "clear":
+        key = ""
+    if key and not _re.fullmatch(r"[0-9a-fA-F]{32}", key):
+        print("高德 key 应为 32 位十六进制字符串，请检查是否复制完整")
+        return 1
+    if _re.search(r"(?m)^amap_key\s*=.*$", text):
+        text = _re.sub(r"(?m)^amap_key\s*=.*$", "amap_key = " + key, text)
+    elif "[server]" in text:
+        text = text.replace("[server]", "[server]\namap_key = " + key, 1)
+    else:
+        text += "\n[server]\namap_key = " + key + "\n"
+    open(path, "w", encoding="utf-8").write(text)
+    print("已" + ("设置 amap_key" if key else "清除 amap_key") + "，请重启服务生效: systemctl restart bydkz")
+    return 0
 
 
 def token_cli(sub: str, args: list[str]) -> int:
@@ -218,6 +254,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if cmd == "token":
         return token_cli(rest[0] if rest else "list", rest[1:])
+
+    if cmd == "amap":
+        return amap_cli(rest)
 
     cfg, sopts = load_config()
 

@@ -8,7 +8,7 @@
 #   3) 6 位控车密码（PIN）
 # 然后生成随机 API 令牌，把三样信息用 PBKDF2 + AES-256-CBC + HMAC 加密写入 secrets.enc，
 # 主密钥写入 master.key（0600）。bydkz.ini 里不再有任何明文账号/密码/PIN。
-# 非交互部署可用环境变量：BYD_PHONE / BYD_PASSWORD / BYD_PIN
+# 非交互部署可用环境变量：BYD_PHONE / BYD_PASSWORD / BYD_PIN / BYD_AMAP_KEY（可选）
 set -euo pipefail
 DEST="${1:-/opt/bydkz}"
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
@@ -30,17 +30,24 @@ if [ -z "$PASSWORD" ]; then read -r -s -p "登录密码（不回显）: " PASSWO
 if [ -z "$PIN" ]; then read -r -s -p "6 位控车密码 PIN（不回显）: " PIN; echo; fi
 if [ -z "$PHONE" ] || [ -z "$PASSWORD" ] || [ -z "$PIN" ]; then echo "三项都不能为空"; exit 1; fi
 
+# 可选：高德 Web服务 key（定位页显示高德地图+中文地址；不填则用免 key 的简易地图）
+AMAP_KEY="${BYD_AMAP_KEY:-}"
+if [ -z "$AMAP_KEY" ]; then
+  read -r -p "高德 Web服务 key（可回车跳过；之后可用 python3 -m bydkz.cli amap <key> 补填）: " AMAP_KEY || true
+fi
+
 echo "[3/5] 拷贝代码到 $DEST 并生成加密配置"
 mkdir -p "$DEST"
 cp -r "$SRC/bydkz" "$DEST/"
 rm -rf "$DEST/bydkz/__pycache__"
-BYD_PHONE="$PHONE" BYD_PASSWORD="$PASSWORD" BYD_PIN="$PIN" DEST="$DEST" python3 - <<'PY'
+BYD_PHONE="$PHONE" BYD_PASSWORD="$PASSWORD" BYD_PIN="$PIN" BYD_AMAP_KEY="$AMAP_KEY" DEST="$DEST" python3 - <<'PY'
 import os, secrets, sys
 dest = os.environ["DEST"]
 sys.path.insert(0, dest)
 from bydkz.secrets_vault import encrypt_dict
 
 phone = os.environ["BYD_PHONE"]; password = os.environ["BYD_PASSWORD"]; pin = os.environ["BYD_PIN"]
+amap_key = os.environ.get("BYD_AMAP_KEY", "").strip()
 master = secrets.token_hex(24)
 blob = encrypt_dict({"phone": phone, "password": password, "pin": pin}, master)
 token = secrets.token_hex(16).upper()
@@ -79,6 +86,8 @@ allow_raw = 0
 arm_seconds = 120
 # 可选：仅允许这些来源 IP，逗号分隔；留空不限
 allowed_ips =
+# 可选：高德开放平台「Web服务」key（定位页地图+地址）；留空则用免 key 简易地图
+amap_key = {amap_key}
 """
 with open(os.path.join(dest, "bydkz.ini"), "w", encoding="utf-8") as f:
     f.write(ini)
@@ -109,3 +118,4 @@ systemctl --no-pager --full status bydkz | head -10
 echo
 echo "本机自测: curl -s http://127.0.0.1:8889/ping"
 echo "记住上面打印的 API_TOKEN：构建 APK 时用 -Pbydkz.token=<API_TOKEN>（不要提交到 git）"
+echo "定位页高德 key 可随时补填/更换: cd $DEST && python3 -m bydkz.cli amap <高德Web服务key> && systemctl restart bydkz"
