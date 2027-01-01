@@ -38,6 +38,7 @@
 
 - **`ssck` 原始数据**：电量、纯电续航、门锁、车窗/天窗、后备箱、四轮胎压、充电枪、预计充满时间、总里程、平均能耗等 100+ 字段。
 - **`ssck1` 可视化页面**：服务端把车况渲染成手机友好的 HTML 卡片页，App 车况页用 WebView 直接展示；充电状态优先取官方 `smallUiSmartChargeTips` 文案（“正在充电 / 已预约充电”）。
+- **车辆定位页（`gps1`）**：服务端返回经纬度并用高德静态地图 + 逆地理编码渲染成定位页，App「轨迹」页签用 WebView 展示；在 `bydkz.ini` 的 `[server]` 填 `amap_key`（高德 Web服务 key，个人开发者免费额度即可）后显示地图与地址。
 
 ### 3. 蓝牙近场无感解锁
 
@@ -101,7 +102,7 @@ python -m bydkz.cli serve       # 启动 API（默认 8889）
 
 ### 3. 安装 APK
 
-- 直接下载 [releases/bydkz-v1.0.19.apk](releases/bydkz-v1.0.19.apk) 安装；
+- 直接下载 [releases/bydkz-v1.0.20.apk](releases/bydkz-v1.0.20.apk) 安装；
 - 或自行构建：
   ```bash
   cd android
@@ -145,7 +146,7 @@ BYDyuancheng-zhu/
 ├── assets/
 │   └── logo.svg                 # 矢量图标（篆体“宋”）
 ├── releases/
-│   └── bydkz-v1.0.19.apk         # 最新已签名 APK（不含任何密钥/地址）
+│   └── bydkz-v1.0.20.apk         # 最新已签名 APK（不含任何密钥/地址）
 ├── server/                      # 服务端（纯 Python 标准库）
 │   ├── bydkz/
 │   │   ├── wbsk.py              # WBSK 白盒 AES 信封（CN 版外层）

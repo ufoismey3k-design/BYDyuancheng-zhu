@@ -19,10 +19,12 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
 import re
+import secrets
 import threading
 import time
 import urllib.parse
@@ -30,7 +32,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import client as api
 from .client import BydClient, BydConfig, BydError
-from .status_html import render_status_html
+from .status_html import render_status_html, render_gps_html
+from . import geo
 
 # 座椅控制参数模板（字段取自 exe 内的 controlParamsMap 字面量）
 _SEAT_TEMPLATE = {
@@ -86,12 +89,13 @@ class Gateway:
 
     def __init__(self, cfg: BydConfig, vin: str = "", sign_mode: str = "hmac", sign_key: str = "",
                  allowed_ips: str = "", allow_raw: bool = False, arm_seconds: int = 120,
-                 tokens: list | None = None):
+                 tokens: list | None = None, amap_key: str = ""):
         self.cfg = cfg
         self.client = BydClient(cfg)
         self.vin = vin
         self.sign_mode = sign_mode
         self.tokens = tokens or []          # [{name, token, enabled}]
+        self.amap_key = (amap_key or "").strip()  # 高德 Web 服务 key（可选，用于 gps1 定位页）
         self.sign_key = sign_key or cfg.pin
         self.allowed_ips = {ip.strip() for ip in allowed_ips.split(",") if ip.strip()}
         self.allow_raw = allow_raw
@@ -353,6 +357,23 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _signed_path(self, cmd: str) -> str:
+        """用第一个可用令牌生成一个新的签名 URL（供页面内“刷新”链接使用）。"""
+        gw = self.gateway
+        tok = ""
+        for t in gw.tokens:
+            if t.get("enabled", True) and t.get("token"):
+                tok = t["token"]
+                break
+        if not tok:
+            tok = gw.sign_key
+        if not tok:
+            return ""
+        ts = str(int(time.time()))
+        n = secrets.token_hex(8)
+        sign = hmac.new(tok.encode("utf-8"), f"{cmd}|{ts}|{n}".encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"/byd?id={cmd}&ts={ts}&n={n}&sign={sign}"
+
     # 简易防爆破：按 IP 记失败次数，超阈值锁定一段时间
     _fail_lock = threading.Lock()
     _fails: dict = {}   # ip -> [first_fail_ts, count, locked_until]
@@ -464,6 +485,34 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"code": 403, "msg": "危险操作需二次确认：请先调用 arm", "need_arm": True, "id": cmd}, 403)
             return
         try:
+            if cmd.lower() in ("gps1", "wz1"):
+                data = self.gateway.cmd_gps()
+                meta = None
+                try:
+                    meta = self.gateway.vehicle_meta()
+                except Exception:  # noqa: BLE001
+                    meta = None
+                lat, lon = data.get("latitude"), data.get("longitude")
+                address = ""
+                png = b""
+                key = getattr(self.gateway, "amap_key", "") or ""
+                if key and lat is not None and lon is not None:
+                    rg = geo.amap_regeo(lat, lon, key)
+                    address = rg.get("address", "") if isinstance(rg, dict) else ""
+                    png = geo.amap_static_png(lat, lon, key)
+                uri = geo.amap_uri(lat, lon, "我的车") if (lat is not None and lon is not None) else ""
+                page = render_gps_html(
+                    data, meta, address=address,
+                    map_png_b64=base64.b64encode(png).decode("ascii") if png else "",
+                    refresh_url=self._signed_path("gps1"),
+                    amap_uri=uri, has_key=bool(key),
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(page)))
+                self.end_headers()
+                self.wfile.write(page)
+                return
             if cmd.lower() == "ssck1":
                 data = self.gateway.run("ssck")
                 meta = None

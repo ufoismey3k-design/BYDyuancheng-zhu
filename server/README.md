@@ -49,6 +49,7 @@ python3 -m bydkz.cli serve      # 启动 API（默认 8889）
 | `sign_mode` / `sign_key` | 鉴权方式（默认 `hmac`，令牌在 `tokens.json` 或 `sign_key`） |
 | `arm_seconds` | 敏感指令二次确认窗口（秒） |
 | `allowed_ips` | 可选来源 IP 白名单，逗号分隔 |
+| `amap_key` | 可选：高德开放平台「Web服务」key，用于 gps1 定位页的地图与地址 |
 
 ## 本地 API
 
@@ -64,6 +65,7 @@ GET http://<host>:8889/byd?id=<命令>&ts=<秒>&n=<随机串>&sign=<签名>
 |---|---|---|---|
 | ssck / ssck1 | 实时车况（ssck1 为 HTML 页，含车型/VIN） | sdcm / jscm | 锁车 / 解锁 |
 | car | 车型信息（VIN/车型/车系/配置/颜色/车牌） | check | 令牌自检 |
+| gps / gps1 | 车辆定位 JSON / 定位 HTML 页（高德地图+地址） | arm | 控车前二次确认 |
 | znpd / znpds | 智能锁/解锁 | jssd | 解锁上电 |
 | ktgb / ktdk9 | 熄火 / 开空调(25℃) | hbxk / hbxg | 开 / 关后备箱 |
 | sdmd / clsd | 双闪鸣笛 / 仅双闪 | cctq / gbcc | 降窗透气 / 关全车车窗 |

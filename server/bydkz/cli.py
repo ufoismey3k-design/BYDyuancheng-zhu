@@ -119,6 +119,7 @@ def load_config(path: str = INI_PATH) -> tuple[BydConfig, dict]:
         "arm_seconds": int((s.get("arm_seconds") or "120").strip() or 120),
         "vin": g("vin"),
         "tokens": _load_tokens(os.path.join(base_dir, "tokens.json")),
+        "amap_key": (s.get("amap_key") or "").strip(),
     }
     return cfg, server_opts
 
@@ -275,7 +276,8 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "serve":
             gw = Gateway(cfg, vin=sopts["vin"], sign_mode=sopts["sign_mode"], sign_key=sopts["sign_key"],
                          allowed_ips=sopts.get("allowed_ips", ""), allow_raw=sopts.get("allow_raw", False),
-                         arm_seconds=sopts.get("arm_seconds", 120), tokens=sopts.get("tokens", []))
+                         arm_seconds=sopts.get("arm_seconds", 120), tokens=sopts.get("tokens", []),
+                         amap_key=sopts.get("amap_key", ""))
             serve(gw, host=sopts["host"], port=sopts["port"])
             return 0
 

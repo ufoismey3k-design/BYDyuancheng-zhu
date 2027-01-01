@@ -73,6 +73,7 @@ public class MainActivity extends AppCompatActivity {
     private TextView ctrlSignal, ctrlElec, ctrlRange, ctrlLock, ctrlTrunk;
     // 车况页
     private WebView webView;
+    private WebView trackWebView;
     private boolean pendingProx = false;
     // 设备页
     private TextView boundName, boundMac;
@@ -151,6 +152,7 @@ public class MainActivity extends AppCompatActivity {
         for (int i = 0; i < 5; i++) tabViews[i].setTextColor(i == idx ? C_PRIMARY : C_MUTED);
         if (idx == 0) refreshControl();
         if (idx == 1) refreshWeb();
+        if (idx == 2) refreshTrackWeb();
         if (idx == 3) refreshBound();
     }
 
@@ -414,17 +416,37 @@ public class MainActivity extends AppCompatActivity {
     private View buildTrack() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(14), 0, dp(14), dp(24));
-        root.addView(title("行车轨迹"));
-        LinearLayout c = card(0xFFFFFFFF, 18);
-        TextView tv = new TextView(this);
-        tv.setText("轨迹查询需要服务端接入比亚迪行程/定位接口，当前版本暂未开放。\n\n后续会在服务端补上 /tripReport 与 gps 接口后在这里展示最近行程。");
-        tv.setTextColor(C_TEXT);
-        tv.setTextSize(14);
-        tv.setLineSpacing(dp(4), 1.2f);
-        c.addView(tv);
-        root.addView(c);
-        return scroll(root);
+        root.setPadding(dp(14), 0, dp(14), 0);
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView t = title("位置");
+        head.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        head.addView(button("🔄 刷新定位", true, v -> refreshTrackWeb()));
+        root.addView(head);
+
+        trackWebView = new WebView(this);
+        WebSettings ws = trackWebView.getSettings();
+        ws.setJavaScriptEnabled(false);
+        ws.setDomStorageEnabled(false);
+        ws.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        trackWebView.setWebViewClient(new WebViewClient());
+        trackWebView.setBackgroundColor(C_BG);
+        root.addView(trackWebView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        return root;
+    }
+
+    private void refreshTrackWeb() {
+        if (trackWebView == null) return;
+        if (prefs.host().isEmpty()) {
+            trackWebView.loadDataWithBaseURL(null, "<h3 style='padding:24px;font-family:sans-serif'>请先在「设置」里配置 API 地址和令牌</h3>", "text/html", "utf-8", null);
+            return;
+        }
+        try {
+            trackWebView.loadUrl(Api.signedUrl(prefs, "gps1"));
+        } catch (Exception e) {
+            toast("生成签名失败：" + e.getMessage());
+        }
     }
 
     // ---------------------------------------------------------------- 设备页

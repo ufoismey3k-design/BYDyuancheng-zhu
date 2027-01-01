@@ -386,3 +386,83 @@ def render_status_html(d: dict, meta: dict | None = None) -> str:
     return ('<!doctype html><html><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>实时车况</title><style>{_CSS}</style></head><body>{body}</body></html>')
+
+
+# ---------------------------------------------------------------- 定位页 gps1
+
+def render_gps_html(gps: dict, meta: dict | None = None, address: str = "", map_png_b64: str = "",
+                    refresh_url: str = "", amap_uri: str = "", has_key: bool = False) -> str:
+    """gps1：把车辆定位渲染成手机友好的 HTML 页面（高德静态地图 + 逆地理地址）。"""
+    if not isinstance(gps, dict):
+        gps = {}
+    meta = meta or {}
+    lat = gps.get("latitude")
+    lon = gps.get("longitude")
+    ts = gps.get("gpsTimeStamp")
+    try:
+        lat_s = f"{float(lat):.6f}"
+        lon_s = f"{float(lon):.6f}"
+        has_fix = float(lat) != 0 or float(lon) != 0
+    except (TypeError, ValueError):
+        lat_s = lon_s = "--"
+        has_fix = False
+    addr = str(address or "").strip()
+    if not addr:
+        addr = "已定位" if has_fix else "暂无定位（车辆未上报 GPS 或处于休眠）"
+    try:
+        t = int(ts)
+        when = time.strftime("%m-%d %H:%M:%S", time.gmtime(t + 8 * 3600)) if t > 0 else "--"
+    except (TypeError, ValueError):
+        when = "--"
+
+    model = str(meta.get("model") or "").strip()
+    plate = str(meta.get("plate") or "").strip()
+    vin = str(meta.get("vin") or "").strip()
+    meta_bits = [x for x in (model, plate) if x]
+    meta_line = " · ".join(meta_bits)
+    vin_line = f"VIN {vin}" if vin else ""
+
+    if map_png_b64:
+        map_html = (f'<a href="{_esc(amap_uri)}" target="_blank" rel="noopener" class="map">'
+                    f'<img src="data:image/png;base64,{map_png_b64}" alt="车辆位置地图" /></a>'
+                    f'<div class="map-tip">点击地图可在高德地图中打开</div>')
+    else:
+        if has_key:
+            map_html = '<div class="nomap">地图暂时加载失败（高德接口不可用或配额用尽）</div>'
+        else:
+            map_html = ('<div class="nomap">未配置高德地图 key：在服务端 bydkz.ini 的 [server] 里填 '
+                        '<b>amap_key</b>（高德开放平台「Web服务」key）后重启服务，即可显示地图与地址。</div>')
+
+    refresh_html = f'<a class="btn" href="{_esc(refresh_url)}">🔄 刷新定位</a>' if refresh_url else ""
+    open_html = f'<a class="btn primary" href="{_esc(amap_uri)}" target="_blank" rel="noopener">📍 在高德地图打开</a>' if amap_uri else ""
+
+    body = f"""
+<div class="wrap">
+  <div class="hero">
+    <div class="hero-t">车辆位置</div>
+    <div class="hero-s">{_esc(addr)}</div>
+    <div class="hero-m">{_esc(meta_line)}{('<br>' + _esc(vin_line)) if vin_line else ''}</div>
+  </div>
+  {map_html}
+  <div class="actions">{refresh_html}{open_html}</div>
+  <div class="sec">定位信息</div>
+  <div class="rows">
+    {_row("纬度", lat_s)}
+    {_row("经度", lon_s)}
+    {_row("GPS 时间", when)}
+    {_row("定位状态", "有定位" if has_fix else "无定位")}
+  </div>
+  <div class="foot">定位来自车辆实时接口 · 地图/地址来自高德 · 仅本页可见</div>
+</div>"""
+    css = _CSS + """
+.map{display:block;border-radius:16px;overflow:hidden;box-shadow:0 2px 8px rgba(31,27,46,.08);background:#fff}
+.map img{display:block;width:100%;height:auto}
+.map-tip{font-size:11px;color:#a7a2bd;text-align:center;margin-top:6px}
+.nomap{background:#fff;border-radius:16px;padding:18px 14px;color:#6e6985;font-size:13px;line-height:1.7;box-shadow:0 2px 8px rgba(31,27,46,.05)}
+.actions{display:flex;gap:10px;margin-top:12px}
+.actions .btn{flex:1;display:block;text-align:center;padding:11px 10px;border-radius:14px;font-size:14px;font-weight:600;background:#fff;color:#5b3df5;box-shadow:0 2px 8px rgba(31,27,46,.06);text-decoration:none}
+.actions .btn.primary{background:linear-gradient(135deg,#6a4df0,#8f7bff);color:#fff}
+"""
+    return ('<!doctype html><html><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<title>车辆位置</title><style>{css}</style></head><body>{body}</body></html>')
