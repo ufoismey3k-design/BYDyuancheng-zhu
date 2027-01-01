@@ -14,10 +14,13 @@ import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -96,6 +99,8 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         setContentView(buildRoot());
         requestPermissionsIfNeeded();
+        // 之前开过近场感应但服务被系统清掉时，打开 App 自动拉起来
+        if (prefs.proximityOn() && hasProxPerms()) startProximity();
         select(0);
     }
 
@@ -607,6 +612,54 @@ public class MainActivity extends AppCompatActivity {
         if (!need.isEmpty()) ActivityCompat.requestPermissions(this, need.toArray(new String[0]), REQ_PERM);
     }
 
+    private void requestPermissionsWithFeedback() {
+        if (hasProxPerms()) {
+            toast("权限已全部授予（附近设备 / 定位 / 通知）");
+            return;
+        }
+        requestPermissionsIfNeeded();
+        toast("请在弹出的系统窗口里授予权限");
+    }
+
+    /** 申请电池优化白名单；已被系统限制后台时引导到应用详情页（自启动 / 耗电管理）。 */
+    private void requestBackgroundRun() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            boolean ignoring = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+            if (ignoring) {
+                toast("已在电池优化白名单；如仍被清理，请在应用信息里允许自启动/后台运行");
+                openAppDetails();
+                return;
+            }
+            try {
+                Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                i.setData(Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+                toast("请在系统弹窗中选择「允许」");
+            } catch (Throwable t) {
+                try {
+                    startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                    toast("请在列表中找到「BYD远程」并设为不限制");
+                } catch (Throwable t2) {
+                    openAppDetails();
+                }
+            }
+        } catch (Throwable t) {
+            CrashLog.log(this, "ui", "requestBackgroundRun fail: " + android.util.Log.getStackTraceString(t));
+            toast("打开设置失败：" + t);
+        }
+    }
+
+    private void openAppDetails() {
+        try {
+            Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            i.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+        } catch (Throwable t) {
+            toast("无法打开应用信息：" + t);
+        }
+    }
+
     @Override
     public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
@@ -640,8 +693,10 @@ public class MainActivity extends AppCompatActivity {
         t0.setTypeface(Typeface.DEFAULT_BOLD);
         t0.setTextColor(C_TEXT);
         c0.addView(t0);
-        c0.addView(hint("防止系统清理应用，确保蓝牙扫描长效运行，需要授予「附近设备/定位/通知」权限，并允许后台高耗电。"));
-        c0.addView(button("⚙ 申请权限 / 开启后台运行", true, v -> requestPermissionsIfNeeded()));
+        c0.addView(hint("防止系统清理应用：授予「附近设备/定位/通知」权限，并把本应用加入电池优化白名单、允许自启动/后台高耗电。"));
+        c0.addView(row2(
+                button("⚙ 申请权限", true, v -> requestPermissionsWithFeedback()),
+                button("🔋 后台运行设置", false, v -> requestBackgroundRun())));
         root.addView(c0);
 
         // 显示模式

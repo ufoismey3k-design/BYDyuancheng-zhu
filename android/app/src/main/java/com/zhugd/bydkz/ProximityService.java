@@ -85,6 +85,7 @@ public class ProximityService extends Service {
     private volatile long nextUnlockTryAt = 0L;
     private volatile long nextLockTryAt = 0L;
     private volatile long weakSince = 0L;
+    private volatile long lastTraceAt = 0L;
     private final long svcStartedAt = System.currentTimeMillis();
     private final ArrayDeque<long[]> samples = new ArrayDeque<>(); // [ts, rssi]
 
@@ -113,9 +114,14 @@ public class ProximityService extends Service {
             CrashLog.log(this, "svc", "startForeground ok");
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
             if (pm != null) {
-                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "bydkz:proximity");
-                wakeLock.setReferenceCounted(false);
-                wakeLock.acquire();
+                try {
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "bydkz:proximity");
+                    wakeLock.setReferenceCounted(false);
+                    wakeLock.acquire();
+                } catch (Throwable wt) {
+                    // 唤醒锁拿不到也不影响前台服务运行（之前这里抛异常会把整个服务带崩）
+                    CrashLog.log(this, "svc", "wakelock fail: " + Log.getStackTraceString(wt));
+                }
             }
             registerBtReceiver();
         } catch (Throwable t) {
@@ -304,20 +310,25 @@ public class ProximityService extends Service {
             startLock("远离锁车");
         }
 
+        // 诊断轨迹：最多每 10 秒记一条，便于事后从 proximity.log 复盘信号变化
+        if (now - lastTraceAt > 10000L) {
+            lastTraceAt = now;
+            CrashLog.log(this, "rssi", "rssi=" + rssi + " state=" + state
+                    + " armed=" + armedForUnlock + " weakMs=" + (weakSince > 0 ? now - weakSince : 0));
+        }
+
         maybeAdjustScanMode(now);
         refreshNotification();
     }
 
     private void startUnlock(String label) {
         unlockInFlight = true;
-        lastOpAt = System.currentTimeMillis();
         String cmd = prefs.unlockWithPower() ? "jssd" : "jscm";
         sendCommand(cmd, label, true);
     }
 
     private void startLock(String label) {
         lockInFlight = true;
-        lastOpAt = System.currentTimeMillis();
         sendCommand("sdcm", label, false);
     }
 
@@ -341,6 +352,7 @@ public class ProximityService extends Service {
     private void onCommandDone(String id, String label, boolean unlockAction, boolean ok, String msg) {
         long now = System.currentTimeMillis();
         CrashLog.log(this, "svc", label + " " + id + " -> " + (ok ? "ok" : ("fail " + msg)));
+        if (ok) lastOpAt = now; // 冷却只按“成功执行”计时，失败按 12 秒节奏重试
         if (unlockAction) {
             unlockInFlight = false;
             if (ok) {
