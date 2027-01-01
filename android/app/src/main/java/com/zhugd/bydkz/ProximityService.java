@@ -47,6 +47,8 @@ public class ProximityService extends Service {
     private static final String TAG = "BydkzProximity";
     private static final String CH = "bydkz_prox";
     private static final int NOTI_ID = 1001;
+    private static final String ACT_UNLOCK = "com.zhugd.bydkz.ACTION_UNLOCK";
+    private static final String ACT_LOCK = "com.zhugd.bydkz.ACTION_LOCK";
 
     /** 解锁去抖窗口：窗口内至少 2 次采样 >= 解锁阈值（熄屏时 ColorOS 会节流扫描，窗口放宽到 12 秒）。 */
     private static final long UNLOCK_CONFIRM_WINDOW_MS = 12000;
@@ -136,6 +138,15 @@ public class ProximityService extends Service {
         if (prefs == null) { stopSelf(); return START_NOT_STICKY; }
         handler.removeCallbacks(tickRun);
         handler.post(tickRun);
+        // 通知栏快捷按钮：等不及熄屏节流时可以点“立即解锁/立即锁车”
+        if (intent != null && intent.getAction() != null) {
+            String act = intent.getAction();
+            if (ACT_UNLOCK.equals(act) && !unlockInFlight) {
+                startUnlock("快捷解锁");
+            } else if (ACT_LOCK.equals(act) && !lockInFlight) {
+                startLock("快捷锁车");
+            }
+        }
         try {
             startScan(true);
         } catch (Throwable t) {
@@ -445,11 +456,19 @@ public class ProximityService extends Service {
         Intent i = new Intent(this, MainActivity.class);
         PendingIntent pi = PendingIntent.getActivity(this, 0, i,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent unlockPi = PendingIntent.getService(this, 1002,
+                new Intent(this, ProximityService.class).setAction(ACT_UNLOCK),
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent lockPi = PendingIntent.getService(this, 1003,
+                new Intent(this, ProximityService.class).setAction(ACT_LOCK),
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         return new NotificationCompat.Builder(this, CH)
                 .setSmallIcon(R.drawable.ic_check)
                 .setContentTitle("BYD远程 · 近场感应")
                 .setContentText(text)
                 .setContentIntent(pi)
+                .addAction(0, "立即解锁", unlockPi)
+                .addAction(0, "立即锁车", lockPi)
                 .setOngoing(true)
                 .build();
     }
