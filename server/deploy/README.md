@@ -67,3 +67,19 @@ curl -s http://127.0.0.1:8889/ping
 - `bydkz.ini` 里没有任何明文账号/密码/PIN（加密在 `secrets.enc`，主密钥 `master.key`，均 0600）；
 - 接口默认 HMAC 签名 + 防重放，控车等危险指令需先 `arm`；
 - 生产环境把 `host` 保持 `127.0.0.1`，只经反代对外；不要把 8889 直接暴露公网。
+
+## Web 面板（可选）
+
+```bash
+cd /opt/bydkz
+python3 -m bydkz.cli admin <至少6位密码>   # 设置/重置面板管理密码
+systemctl restart bydkz
+```
+
+- 访问方式（推荐 SSH 隧道，避免密码走公网明文 HTTP）：
+  ```bash
+  ssh -L 8889:127.0.0.1:8889 root@<你的主机>
+  # 本地浏览器打开 http://127.0.0.1:8889/panel
+  ```
+- 或者等域名 HTTPS 反代就绪后访问 `https://你的域名/panel`；
+- 面板包含：概览、控车、位置/轨迹（左免 key 地图 + 右高德地图）、设备管理（令牌列表 + 服务端虚拟设备指纹）、系统（配置/日志/轨迹库统计）。
