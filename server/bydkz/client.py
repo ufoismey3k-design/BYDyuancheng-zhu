@@ -29,6 +29,8 @@ EP_VEHICLE_LIST = "/app/auth/getAllListByUserId"
 EP_RT_REQUEST = "/vehicleInfo/vehicle/vehicleRealTimeRequest"
 EP_RT_RESULT = "/vehicleInfo/vehicle/vehicleRealTimeResult"
 EP_GPS_REQUEST = "/vehicleInfo/gps/locationRequestService"
+EP_GPS_INFO = "/control/getGpsInfo"
+EP_GPS_INFO_RESULT = "/control/getGpsInfoResult"
 EP_VERIFY_PWD = "/vehicle/vehicleswitch/verifyControlPassword"
 EP_REMOTE_CONTROL = "/control/rc/remoteControl"
 EP_REMOTE_RESULT = "/control/rc/remoteControlResult"
@@ -326,6 +328,37 @@ class BydClient:
         if str(resp.get("code")) != "0":
             raise BydError(f"车况查询失败: code={resp.get('code')} message={resp.get('message', '')}", resp.get("code"), resp)
         return json.loads(aes_decrypt_hex(resp["respondData"], content_key))
+
+    def gps_info(self, vin: str) -> dict:
+        """车辆定位（CN 版）：/vehicleInfo/gps/locationRequestService 同步返回经纬度与 GPS 时间戳。"""
+        inner = {**self._inner_base(_now_ms()), "vin": vin}
+        outer, content_key = self._token_envelope(inner, vin)
+        resp = self._post(EP_GPS_REQUEST, outer)
+        code = str(resp.get("code"))
+        if code != "0":
+            raise BydError(f"定位请求失败: code={code} message={resp.get('message', '')}", code, resp)
+        rd = resp.get("respondData")
+        body = {}
+        if isinstance(rd, str) and rd:
+            try:
+                body = json.loads(aes_decrypt_hex(rd, content_key))
+            except Exception:
+                body = {}
+        if isinstance(body.get("data"), dict):
+            merged = dict(body)
+            merged.update(body["data"])
+            body = merged
+        if not isinstance(body, dict):
+            body = {}
+        # 统一字段名
+        out = {
+            "latitude": body.get("latitude"),
+            "longitude": body.get("longitude"),
+            "gpsTimeStamp": body.get("gpsTimeStamp"),
+            "onlineStatus": body.get("onlineStatus"),
+            "raw": body,
+        }
+        return out
 
     def poll_realtime(self, vin: str, attempts: int = 8, interval: float = 1.5) -> dict:
         """触发一次实时车况查询并轮询结果。"""

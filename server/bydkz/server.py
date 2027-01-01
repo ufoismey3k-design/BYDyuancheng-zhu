@@ -159,6 +159,11 @@ class Gateway:
     # 车控回执轮询：参考华为钱包车钥匙文档的超时口径——解闭锁/寻车 4 秒，车窗/后备箱/空调/座椅 15 秒
     _FAST_CMDS = {api.CMD_LOCK, api.CMD_UNLOCK, api.CMD_FIND_CAR, api.CMD_FLASH}
 
+    def cmd_gps(self) -> dict:
+        vin = self.ensure_vin()
+        self.ensure_login()
+        return self._with_relogin(lambda: self.client.gps_info(vin))
+
     def cmd_control(self, command: str, params: dict | None = None) -> dict:
         vin = self.ensure_vin()
         self.ensure_login()
@@ -219,7 +224,9 @@ class Gateway:
             return self.cmd_control(api.CMD_SEAT, seat_params(copilotHeat=1))
         if cmd == "fjrg":
             return self.cmd_control(api.CMD_SEAT, seat_params(copilotHeat=3))
-        if cmd in ("yycd", "yygb", "cxwz", "cxwz1", "gps", "jszk", "jsyk", "jlxc", "jsxc"):
+        if cmd in ("gps", "cxwz", "cxwz1"):
+            return self.cmd_gps()
+        if cmd in ("yycd", "yygb", "jszk", "jsyk", "jlxc", "jsxc"):
             raise BydError(f"命令 {cmd} 尚未实现（需要抓包校准接口）", "NOT_IMPL")
         raise BydError(f"未知命令: {cmd}", "UNKNOWN_CMD")
 

@@ -69,7 +69,7 @@ GET http://<host>:8889/byd?id=<命令>&ts=<秒>&n=<随机串>&sign=<签名>
 | sdmd / clsd | 双闪鸣笛 / 仅双闪 | cctq / gbcc | 降窗透气 / 关全车车窗 |
 | ztfk / ztfg | 主驾通风 开/关 | zjrk / zjrg | 主驾加热 开/关 |
 | ftfk / ftfg | 副驾通风 开/关 | fjrk / fjrg | 副驾加热 开/关 |
-| yycd / yygb | 预约充电（未接入） | cxwz / gps | 位置/轨迹（未接入） |
+| yycd / yygb | 预约充电（未接入） | cxwz / gps | 车辆定位（经纬度 + GPS 时间戳） |
 
 ## 协议要点（CN 版）
 
@@ -81,6 +81,6 @@ GET http://<host>:8889/byd?id=<命令>&ts=<秒>&n=<随机串>&sign=<签名>
 
 ## 尚未接入
 
-预约充电（`/control/smartCharge/*`）、车辆位置/轨迹（`/vehicleInfo/gps/*`、`/tripReport/*`）、签到（`/club/sea/commonUc/activity/sign/signIn`）、高温消毒指令。
+预约充电（`/control/smartCharge/*`）、行程/轨迹报表（`/tripReport/*`，接口路径已确认，参数待接）、签到（`/club/sea/commonUc/activity/sign/signIn`）、高温消毒指令。
 
 协议与致谢：CN 版 WBSK 白盒信封与接口协议参考公开逆向项目 [BYD-re](https://github.com/pneuma6/BYD-re)。

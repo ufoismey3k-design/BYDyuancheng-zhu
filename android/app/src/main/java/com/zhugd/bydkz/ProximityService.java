@@ -91,6 +91,8 @@ public class ProximityService extends Service {
     private volatile long scanTotal = 0L;
     private volatile long scanMatched = 0L;
     private volatile long lastCountLogAt = 0L;
+    private volatile long lastLoggedTotal = -1L;
+    private volatile long lastLoggedMatched = -1L;
     // 实验特性：GATT autoConnect 作为“到达唤醒”（硬件白名单连接，不受熄屏扫描节流影响）
     private volatile BluetoothGatt gatt;
     private volatile long gattConnectedAt = 0L;
@@ -384,7 +386,6 @@ public class ProximityService extends Service {
 
         @Override public void onReadRemoteRssi(BluetoothGatt g, int rssi, int status) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
-                CrashLog.log(ProximityService.this, "gatt", "rssi=" + rssi);
                 processRssi(rssi, System.currentTimeMillis(), "gatt");
             } else {
                 CrashLog.log(ProximityService.this, "gatt", "readRssi status=" + status);
@@ -496,9 +497,12 @@ public class ProximityService extends Service {
             startLock("离开锁车");
         }
 
-        // 每 10 秒记录一次扫描结果计数（判断扫描是否真的在回调）
-        if (now - lastCountLogAt > 10000L) {
+        // 扫描结果计数：有变化时最多每 10 秒记一条，无变化时每 5 分钟记一条心跳（控制日志体积）
+        boolean countChanged = scanTotal != lastLoggedTotal || scanMatched != lastLoggedMatched;
+        if ((countChanged && now - lastCountLogAt > 10000L) || now - lastCountLogAt > 300000L) {
             lastCountLogAt = now;
+            lastLoggedTotal = scanTotal;
+            lastLoggedMatched = scanMatched;
             CrashLog.log(this, "scan", "total=" + scanTotal + " matched=" + scanMatched
                     + " mode=" + modeName(currentMode) + " scanning=" + scanning);
         }

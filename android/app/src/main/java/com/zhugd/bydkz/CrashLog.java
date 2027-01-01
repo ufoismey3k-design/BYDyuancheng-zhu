@@ -12,6 +12,19 @@ import java.util.Locale;
 
 /** 把未捕获异常写到应用外部目录，便于无 adb 时排查崩溃。 */
 public class CrashLog {
+    /** 单个日志文件上限：超过后轮转为 .1（只保留 1 份备份），防止长期运行把存储写满。 */
+    private static final long MAX_BYTES = 512 * 1024;
+
+    private static void rotateIfNeeded(File f) {
+        try {
+            if (f.exists() && f.length() > MAX_BYTES) {
+                File old = new File(f.getParentFile(), f.getName() + ".1");
+                if (old.exists()) old.delete();
+                f.renameTo(old);
+            }
+        } catch (Throwable ignored) { }
+    }
+
     /** 写一条调试日志到外部目录（用于无 adb 时排查服务崩溃）。 */
     public static void log(Context ctx, String tag, String msg) {
         try {
@@ -19,6 +32,7 @@ public class CrashLog {
             if (dir == null) return;
             if (!dir.exists()) dir.mkdirs();
             File f = new File(dir, "proximity.log");
+            rotateIfNeeded(f);
             String line = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(new Date()) + " [" + tag + "] " + msg + "\n";
             try (FileWriter fw = new FileWriter(f, true)) { fw.write(line); }
         } catch (Throwable ignored) { }
@@ -56,6 +70,7 @@ public class CrashLog {
                 if (dir != null) {
                     if (!dir.exists()) dir.mkdirs();
                     File f = new File(dir, "crash.txt");
+                    rotateIfNeeded(f);
                     StringWriter sw = new StringWriter();
                     PrintWriter pw = new PrintWriter(sw);
                     pw.println(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date()));
