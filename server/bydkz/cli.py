@@ -122,6 +122,8 @@ def load_config(path: str = INI_PATH) -> tuple[BydConfig, dict]:
         "amap_key": (os.environ.get("BYDKZ_AMAP_KEY") or s.get("amap_key") or "").strip(),
         "admin_hash": (s.get("admin_hash") or "").strip(),
         "panel_secret": (s.get("panel_secret") or "").strip(),
+        "panel_enabled": (s.get("panel_enabled") or "0").strip() in ("1", "true", "yes", "on"),
+        "panel_allow_http": (s.get("panel_allow_http") or "0").strip() in ("1", "true", "yes", "on"),
     }
     return cfg, server_opts
 
@@ -184,6 +186,48 @@ def admin_cli(args: list[str]) -> int:
     open(path, "w", encoding="utf-8").write(text)
     print("已更新面板密码，请重启服务生效: systemctl restart bydkz")
     print("面板入口: http://127.0.0.1:8889/panel （建议经 SSH 隧道或反代访问）")
+    return 0
+
+
+def panel_cli(args: list[str]) -> int:
+    """Web 面板开关（默认关闭；建议在 HTTPS 反代就绪后再开启）。"""
+    import re as _re
+    sub = (args[0] if args else "status").strip().lower()
+    path = os.path.abspath(INI_PATH)
+    if not os.path.isfile(path):
+        print(f"找不到配置文件: {path}")
+        return 1
+    text = open(path, encoding="utf-8").read()
+    if sub == "status":
+        en = _re.search(r"(?m)^panel_enabled\s*=\s*(.*)$", text)
+        http = _re.search(r"(?m)^panel_allow_http\s*=\s*(.*)$", text)
+        adm = _re.search(r"(?m)^admin_hash\s*=\s*(.*)$", text)
+        print("panel_enabled =", (en.group(1).strip() if en else "(未设置，默认关闭)"))
+        print("panel_allow_http =", (http.group(1).strip() if http else "(未设置，默认仅本机/HTTPS)"))
+        print("admin 密码 =", "已设置" if (adm and adm.group(1).strip()) else "未设置")
+        return 0
+    if sub not in ("on", "off", "http-on", "http-off"):
+        print("用法: python3 -m bydkz.cli panel status|on|off|http-on|http-off")
+        print("  on/off        开启/关闭 Web 面板（开启后仅允许本机或 HTTPS 反代访问）")
+        print("  http-on/off   是否允许非 HTTPS 的远程访问（默认关闭，不建议开）")
+        return 1
+    def setkey(t: str, k: str, v: str) -> str:
+        if _re.search(rf"(?m)^{k}\s*=.*$", t):
+            return _re.sub(rf"(?m)^{k}\s*=.*$", f"{k} = {v}", t)
+        if "[server]" in t:
+            return t.replace("[server]", f"[server]\n{k} = {v}", 1)
+        return t + f"\n[server]\n{k} = {v}\n"
+    if sub in ("on", "off"):
+        text = setkey(text, "panel_enabled", "1" if sub == "on" else "0")
+        if sub == "on":
+            adm = _re.search(r"(?m)^admin_hash\s*=\s*(\S+)", text)
+            if not adm:
+                print("提示: 还没有设置面板密码，请先执行 python3 -m bydkz.cli admin <至少6位密码>")
+        print("已" + ("开启" if sub == "on" else "关闭") + " Web 面板，请重启服务: systemctl restart bydkz")
+    else:
+        text = setkey(text, "panel_allow_http", "1" if sub == "http-on" else "0")
+        print("已" + ("允许" if sub == "http-on" else "禁止") + " 非 HTTPS 远程访问面板，请重启服务: systemctl restart bydkz")
+    open(path, "w", encoding="utf-8").write(text)
     return 0
 
 
@@ -319,6 +363,9 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "admin":
         return admin_cli(rest)
 
+    if cmd == "panel":
+        return panel_cli(rest)
+
     cfg, sopts = load_config()
 
     try:
@@ -379,7 +426,9 @@ def main(argv: list[str] | None = None) -> int:
                          arm_seconds=sopts.get("arm_seconds", 120), tokens=sopts.get("tokens", []),
                          amap_key=sopts.get("amap_key", ""), opts=sopts,
                          base_dir=os.path.dirname(os.path.abspath(INI_PATH)) or ".",
-                         admin_hash=sopts.get("admin_hash", ""), panel_secret=sopts.get("panel_secret", ""))
+                         admin_hash=sopts.get("admin_hash", ""), panel_secret=sopts.get("panel_secret", ""),
+                         panel_enabled=sopts.get("panel_enabled", False),
+                         panel_allow_http=sopts.get("panel_allow_http", False))
             serve(gw, host=sopts["host"], port=sopts["port"])
             return 0
 

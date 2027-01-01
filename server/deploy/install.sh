@@ -88,6 +88,11 @@ arm_seconds = 120
 allowed_ips =
 # 可选：高德开放平台「Web服务」key（定位页地图+地址）；留空则用免 key 简易地图
 amap_key = {amap_key}
+# Web 面板默认关闭（安全）：等域名 HTTPS 反代就绪后，执行
+#   python3 -m bydkz.cli admin <密码> && python3 -m bydkz.cli panel on && systemctl restart bydkz
+panel_enabled = 0
+# 是否允许非 HTTPS 远程访问面板（默认 0：仅本机 SSH 隧道或 HTTPS 反代可访问）
+panel_allow_http = 0
 """
 with open(os.path.join(dest, "bydkz.ini"), "w", encoding="utf-8") as f:
     f.write(ini)

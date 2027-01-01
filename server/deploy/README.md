@@ -68,18 +68,21 @@ curl -s http://127.0.0.1:8889/ping
 - 接口默认 HMAC 签名 + 防重放，控车等危险指令需先 `arm`；
 - 生产环境把 `host` 保持 `127.0.0.1`，只经反代对外；不要把 8889 直接暴露公网。
 
-## Web 面板（可选）
+## Web 面板（默认关闭，HTTPS 就绪后再开）
+
+安装后面板是**关闭**状态（访问 `/panel` 返回 404）。等域名 HTTPS 反代就绪后再开启：
 
 ```bash
 cd /opt/bydkz
 python3 -m bydkz.cli admin <至少6位密码>   # 设置/重置面板管理密码
+python3 -m bydkz.cli panel on              # 开启面板
 systemctl restart bydkz
+python3 -m bydkz.cli panel status          # 查看状态
 ```
 
-- 访问方式（推荐 SSH 隧道，避免密码走公网明文 HTTP）：
-  ```bash
-  ssh -L 8889:127.0.0.1:8889 root@<你的主机>
-  # 本地浏览器打开 http://127.0.0.1:8889/panel
-  ```
-- 或者等域名 HTTPS 反代就绪后访问 `https://你的域名/panel`；
+访问闸门（即使开了面板，也不会在公网明文暴露密码）：
+
+- 仅允许 **本机**（推荐 SSH 隧道：`ssh -L 8889:127.0.0.1:8889 root@<主机>`，浏览器打开 `http://127.0.0.1:8889/panel`）或 **HTTPS 反代**（Caddy/Nginx 带 `X-Forwarded-Proto: https`）访问；
+- 其他公网明文 HTTP 访问一律返回 403；
 - 面板包含：概览、控车、位置/轨迹（左免 key 地图 + 右高德地图）、设备管理（令牌列表 + 服务端虚拟设备指纹）、系统（配置/日志/轨迹库统计）。
+- 临时调试如需允许局域网 HTTP，可执行 `python3 -m bydkz.cli panel http-on`（不建议长期开启），用完 `panel http-off`。

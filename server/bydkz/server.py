@@ -90,7 +90,8 @@ class Gateway:
     def __init__(self, cfg: BydConfig, vin: str = "", sign_mode: str = "hmac", sign_key: str = "",
                  allowed_ips: str = "", allow_raw: bool = False, arm_seconds: int = 120,
                  tokens: list | None = None, amap_key: str = "", base_dir: str = "",
-                 opts: dict | None = None, admin_hash: str = "", panel_secret: str = ""):
+                 opts: dict | None = None, admin_hash: str = "", panel_secret: str = "",
+                 panel_enabled: bool = False, panel_allow_http: bool = False):
         self.cfg = cfg
         self.client = BydClient(cfg)
         self.vin = vin
@@ -101,6 +102,8 @@ class Gateway:
         self.opts = opts or {}
         self.admin_hash = admin_hash or ""
         self.panel_secret = panel_secret or ""
+        self.panel_enabled = bool(panel_enabled)
+        self.panel_allow_http = bool(panel_allow_http)
         try:
             store.init(self.base_dir)
         except Exception:  # noqa: BLE001
@@ -487,6 +490,20 @@ class Handler(BaseHTTPRequestHandler):
                     return v
         return ""
 
+    def _panel_gate(self) -> tuple[bool, int, str]:
+        """面板访问闸门：默认关闭；开启后仅允许本机（SSH 隧道）或 HTTPS 反代访问。"""
+        gw = self.gateway
+        if not gw.panel_enabled:
+            return False, 404, "not found"
+        local = (self.client_address[0] in ("127.0.0.1", "::1"))
+        proto = (self.headers.get("X-Forwarded-Proto") or "").lower()
+        ssl_on = (self.headers.get("X-Forwarded-Ssl") or "").lower() == "on"
+        if local or gw.panel_allow_http or proto == "https" or ssl_on:
+            return True, 200, ""
+        return False, 403, ("<h3>403 · 面板仅允许 HTTPS 或本机访问</h3>"
+                            "<p>请通过 HTTPS 反向代理访问，或使用 SSH 隧道：<br>"
+                            "<code>ssh -L 8889:127.0.0.1:8889 root@主机</code> 然后打开 <code>http://127.0.0.1:8889/panel</code></p>")
+
     def _panel_ctx(self, qs: dict) -> dict:
         gw = self.gateway
         return {"gw": gw, "cfg": gw.cfg, "opts": gw.opts, "base_dir": gw.base_dir, "query": qs}
@@ -496,6 +513,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _panel_get(self, parsed, qs):
         gw = self.gateway
+        ok, code, why = self._panel_gate()
+        if not ok:
+            if code == 404:
+                self._send_json({"code": 404, "msg": "not found"}, 404)
+            else:
+                self._send_html(f"<!doctype html><meta charset='utf-8'><body style='font-family:sans-serif;padding:24px'>{why}</body>", 403)
+            return
         if not gw.admin_hash or not gw.panel_secret:
             self._send_html(panel.no_admin_page())
             return
@@ -543,6 +567,13 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(min(length, 64 * 1024)).decode("utf-8", "replace")
         form = urllib.parse.parse_qs(body)
         gw = self.gateway
+        ok, code, why = self._panel_gate()
+        if not ok:
+            if code == 404:
+                self._send_json({"code": 404, "msg": "not found"}, 404)
+            else:
+                self._send_html(f"<!doctype html><meta charset='utf-8'><body style='font-family:sans-serif;padding:24px'>{why}</body>", 403)
+            return
         if not gw.admin_hash or not gw.panel_secret:
             self._send_html(panel.no_admin_page())
             return

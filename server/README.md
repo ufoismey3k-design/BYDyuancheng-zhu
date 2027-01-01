@@ -92,12 +92,15 @@ GET http://<host>:8889/byd?id=<命令>&ts=<秒>&n=<随机串>&sign=<签名>
 服务端自带一个管理面板，和 API 同端口（默认 `http://127.0.0.1:8889/panel`）：
 
 - 页面：概览 / 控车 / 位置·轨迹（左免 key 简易地图 + 右高德地图）/ 设备管理（令牌列表 + 服务端虚拟设备指纹）/ 系统（配置、日志、轨迹库统计）；
-- 首次使用需设置管理密码（仅服务器本机执行）：
+- **默认关闭**（`panel_enabled = 0`，访问 `/panel` 返回 404）；HTTPS 反代就绪后再开：
   ```bash
   python3 -m bydkz.cli admin <至少6位密码>   # 写入 bydkz.ini 的 admin_hash + panel_secret
-  python3 -m bydkz.cli admin off             # 关闭面板登录
+  python3 -m bydkz.cli panel on              # 开启面板（默认仅本机/HTTPS 可访问）
+  python3 -m bydkz.cli panel status          # 查看状态；panel off 关闭
+  python3 -m bydkz.cli panel http-on|http-off  # 是否允许非 HTTPS 远程访问（默认关，不建议开）
   systemctl restart bydkz
   ```
+- 访问闸门：本机（SSH 隧道）或带 `X-Forwarded-Proto: https` 的反代才放行，其余公网明文请求返回 403；
 - 登录后下发 HMAC 签名 HttpOnly Cookie（12 小时有效）+ CSRF token，写操作校验 CSRF；密码 PBKDF2-HMAC-SHA256；连续输错 5 次锁 10 分钟；
 - **安全建议**：面板走明文 HTTP 时不要在公网直接访问，推荐 SSH 隧道 `ssh -L 8889:127.0.0.1:8889 root@<主机>` 后打开 `http://127.0.0.1:8889/panel`，或等域名 HTTPS 反代后再公网使用。
 
