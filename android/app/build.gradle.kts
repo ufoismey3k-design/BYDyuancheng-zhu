@@ -10,8 +10,8 @@ android {
         applicationId = "com.zhugd.bydkz"
         minSdk = 26
         targetSdk = 34
-        versionCode = 13
-        versionName = "1.0.12"
+        versionCode = 14
+        versionName = "1.0.13"
         // 令牌由用户在 App 设置页填写；如需内置可在本地 gradle.properties 加 bydkz.token（不要提交）
         buildConfigField("String", "API_TOKEN", "\"\"")
     }

@@ -24,6 +24,29 @@ public class CrashLog {
         } catch (Throwable ignored) { }
     }
 
+    /** 读取 proximity.log 最后 n 行（应用内诊断用）。 */
+    public static String tail(Context ctx, int n) {
+        try {
+            File dir = ctx.getApplicationContext().getExternalFilesDir("crash");
+            if (dir == null) return "(无日志目录)";
+            File f = new File(dir, "proximity.log");
+            if (!f.exists()) return "(暂无日志)";
+            java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(f));
+            java.util.ArrayDeque<String> q = new java.util.ArrayDeque<>();
+            String line;
+            while ((line = br.readLine()) != null) {
+                q.addLast(line);
+                if (q.size() > n) q.removeFirst();
+            }
+            br.close();
+            StringBuilder sb = new StringBuilder();
+            for (String x : q) sb.append(x).append('\n');
+            return sb.length() == 0 ? "(暂无日志)" : sb.toString();
+        } catch (Throwable t) {
+            return "(读取失败: " + t + ")";
+        }
+    }
+
     public static void install(Context ctx) {
         final Context app = ctx.getApplicationContext();
         final Thread.UncaughtExceptionHandler def = Thread.getDefaultUncaughtExceptionHandler();

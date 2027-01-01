@@ -740,6 +740,25 @@ public class MainActivity extends AppCompatActivity {
         c1.addView(hint("后台常驻前台服务：远处节能扫描，靠近时自动提速、过阈值后降回省电；识别到蓝牙后自动执行指令（需先绑定车辆蓝牙）。"));
         root.addView(c1);
 
+        // 近场诊断日志
+        LinearLayout cDiag = card(0xFFFFFFFF, 18);
+        cDiag.addView(hint("近场诊断：查看 proximity.log 最近 20 行（信号、扫描档位、解锁/锁车结果），排查不解锁/不锁车时用。"));
+        TextView tvDiag = new TextView(this);
+        tvDiag.setTextColor(C_TEXT);
+        tvDiag.setTextSize(11);
+        tvDiag.setTypeface(Typeface.MONOSPACE);
+        tvDiag.setVisibility(View.GONE);
+        cDiag.addView(button("📋 查看近场日志", false, v -> {
+            if (tvDiag.getVisibility() == View.GONE) {
+                tvDiag.setText(CrashLog.tail(this, 20));
+                tvDiag.setVisibility(View.VISIBLE);
+            } else {
+                tvDiag.setVisibility(View.GONE);
+            }
+        }));
+        cDiag.addView(tvDiag);
+        root.addView(cDiag);
+
         root.addView(section("操作冷却间隔"));
         LinearLayout c2 = card(0xFFFFFFFF, 18);
         lblCooldown = new TextView(this);

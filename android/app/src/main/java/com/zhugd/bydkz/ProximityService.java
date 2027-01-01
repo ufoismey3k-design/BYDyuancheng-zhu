@@ -62,8 +62,6 @@ public class ProximityService extends Service {
     private static final long KEEPALIVE_RESTART_MS = 10 * 60 * 1000L;
     /** 控车指令失败后的重试间隔。 */
     private static final long RETRY_DELAY_MS = 12000;
-    /** 启动后若一直没信号，多久才允许“靠近解锁”（避免刚开开关就误触发）。 */
-    private static final long ARM_DELAY_MS = 8000;
 
     private Prefs prefs;
     private BluetoothLeScanner scanner;
@@ -79,14 +77,12 @@ public class ProximityService extends Service {
     private volatile long lastSeenAt = 0L;
     private volatile long lastOpAt = 0L;
     private volatile int state = 0; // 0 未知 1 已靠近(解锁) 2 已远离(锁定)
-    private volatile boolean armedForUnlock = false;
     private volatile boolean unlockInFlight = false;
     private volatile boolean lockInFlight = false;
     private volatile long nextUnlockTryAt = 0L;
     private volatile long nextLockTryAt = 0L;
     private volatile long weakSince = 0L;
     private volatile long lastTraceAt = 0L;
-    private final long svcStartedAt = System.currentTimeMillis();
     private final ArrayDeque<long[]> samples = new ArrayDeque<>(); // [ts, rssi]
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -282,9 +278,6 @@ public class ProximityService extends Service {
         int lockTh = prefs.lockTh();
         boolean cooldownOk = now - lastOpAt > prefs.cooldown() * 1000L;
 
-        // 只有见过“远离/无信号”之后才允许解锁，避免刚打开开关（人已在车旁）就误触发
-        if (rssi <= lockTh) armedForUnlock = true;
-
         // 连续弱信号计时
         if (rssi <= lockTh) {
             if (weakSince == 0L) weakSince = now;
@@ -293,7 +286,7 @@ public class ProximityService extends Service {
         }
 
         // 靠近解锁：3 秒窗口内至少 2 次采样达到阈值
-        if (rssi >= unlockTh && state != 1 && armedForUnlock && cooldownOk
+        if (rssi >= unlockTh && state != 1 && cooldownOk
                 && !unlockInFlight && now >= nextUnlockTryAt) {
             int hits = 0;
             synchronized (samples) {
@@ -314,7 +307,7 @@ public class ProximityService extends Service {
         if (now - lastTraceAt > 10000L) {
             lastTraceAt = now;
             CrashLog.log(this, "rssi", "rssi=" + rssi + " state=" + state
-                    + " armed=" + armedForUnlock + " weakMs=" + (weakSince > 0 ? now - weakSince : 0));
+                    + " weakMs=" + (weakSince > 0 ? now - weakSince : 0) + " mode=" + modeName(currentMode));
         }
 
         maybeAdjustScanMode(now);
@@ -357,7 +350,6 @@ public class ProximityService extends Service {
             unlockInFlight = false;
             if (ok) {
                 state = 1;
-                armedForUnlock = false;
                 weakSince = 0L;
                 nextLockTryAt = 0L;
                 nextUnlockTryAt = 0L;
@@ -389,11 +381,6 @@ public class ProximityService extends Service {
     private void tick() {
         long now = System.currentTimeMillis();
         if (prefs == null) return;
-
-        // 启动后一直没看到车 → 允许解锁判定
-        if (!armedForUnlock && (lastSeenAt == 0L ? now - svcStartedAt >= ARM_DELAY_MS : now - lastSeenAt > ARM_DELAY_MS)) {
-            armedForUnlock = true;
-        }
 
         // 解锁后长时间扫不到 → 判定离开并锁车
         if (state == 1 && !lockInFlight && lastSeenAt > 0
@@ -456,6 +443,22 @@ public class ProximityService extends Service {
     private void updateNotification(String text) {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null) nm.notify(NOTI_ID, buildNotification(text));
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        CrashLog.log(this, "svc", "onTaskRemoved -> schedule restart");
+        try {
+            Intent restart = new Intent(getApplicationContext(), ProximityService.class);
+            PendingIntent pi = PendingIntent.getService(this, 1001, restart,
+                    PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE);
+            android.app.AlarmManager am = (android.app.AlarmManager) getSystemService(Context.ALARM_SERVICE);
+            if (am != null) am.set(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    android.os.SystemClock.elapsedRealtime() + 1500, pi);
+        } catch (Throwable t) {
+            CrashLog.log(this, "svc", "restart schedule fail: " + Log.getStackTraceString(t));
+        }
+        super.onTaskRemoved(rootIntent);
     }
 
     @Override
