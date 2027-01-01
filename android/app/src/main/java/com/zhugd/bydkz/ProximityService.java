@@ -48,8 +48,8 @@ public class ProximityService extends Service {
     private static final String CH = "bydkz_prox";
     private static final int NOTI_ID = 1001;
 
-    /** 解锁去抖窗口：窗口内至少 2 次采样 >= 解锁阈值。 */
-    private static final long UNLOCK_CONFIRM_WINDOW_MS = 3000;
+    /** 解锁去抖窗口：窗口内至少 2 次采样 >= 解锁阈值（熄屏时 ColorOS 会节流扫描，窗口放宽到 12 秒）。 */
+    private static final long UNLOCK_CONFIRM_WINDOW_MS = 12000;
     /** 锁车确认：RSSI 连续 <= 锁定阈值 的持续时间。 */
     private static final long LOCK_CONFIRM_MS = 4000;
     /** 解锁后多久完全扫不到车辆就判定离开。 */
@@ -83,6 +83,9 @@ public class ProximityService extends Service {
     private volatile long nextLockTryAt = 0L;
     private volatile long weakSince = 0L;
     private volatile long lastTraceAt = 0L;
+    private volatile long scanTotal = 0L;
+    private volatile long scanMatched = 0L;
+    private volatile long lastCountLogAt = 0L;
     private final ArrayDeque<long[]> samples = new ArrayDeque<>(); // [ts, rssi]
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -208,9 +211,9 @@ public class ProximityService extends Service {
                 .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
                 .setReportDelay(0)
                 .build();
-        // 非空 MAC 过滤：既只接收目标车辆，也满足熄屏时系统只保留带过滤扫描的要求
-        List<ScanFilter> filters = Collections.singletonList(
-                new ScanFilter.Builder().setDeviceAddress(mac).build());
+        // 注意：部分 ROM（如 ColorOS）对 DeviceAddress 硬件过滤会一直不回调（实测 0 结果），
+        // 这里改为空过滤扫描 + 回调里按 MAC 软件过滤；省电仍靠自适应占空比。
+        List<ScanFilter> filters = Collections.emptyList();
         callback = new ScanCallback() {
             @Override
             public void onScanResult(int callbackType, ScanResult result) {
@@ -229,6 +232,8 @@ public class ProximityService extends Service {
             scanning = true;
             currentMode = mode;
             scanStartedAt = now;
+            scanTotal = 0;
+            scanMatched = 0;
             Log.i(TAG, "BLE scan started mode=" + modeName(mode) + " filter=" + mac);
             CrashLog.log(this, "svc", "scan start mode=" + modeName(mode));
         } catch (SecurityException e) {
@@ -253,6 +258,7 @@ public class ProximityService extends Service {
 
     private void handleResult(ScanResult r) {
         try {
+            scanTotal++;
             handleResultInner(r);
         } catch (Throwable t) {
             CrashLog.log(this, "svc", "handleResult fail: " + Log.getStackTraceString(t));
@@ -264,6 +270,7 @@ public class ProximityService extends Service {
         String mac = dev.getAddress();
         String bound = prefs.deviceMac();
         if (bound == null || bound.isEmpty() || !bound.equalsIgnoreCase(mac)) return;
+        scanMatched++;
         long now = System.currentTimeMillis();
         int rssi = r.getRssi();
         lastRssi = rssi;
@@ -387,6 +394,13 @@ public class ProximityService extends Service {
                 && now - lastSeenAt > LEAVE_TIMEOUT_MS
                 && now - lastOpAt > prefs.cooldown() * 1000L && now >= nextLockTryAt) {
             startLock("离开锁车");
+        }
+
+        // 每 10 秒记录一次扫描结果计数（判断扫描是否真的在回调）
+        if (now - lastCountLogAt > 10000L) {
+            lastCountLogAt = now;
+            CrashLog.log(this, "scan", "total=" + scanTotal + " matched=" + scanMatched
+                    + " mode=" + modeName(currentMode) + " scanning=" + scanning);
         }
 
         // 看门狗：扫描掉了就重来；每 10 分钟主动重启一次
