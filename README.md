@@ -100,7 +100,7 @@ python -m bydkz.cli serve       # 启动 API（默认 8889）
 
 ### 3. 安装 APK
 
-- 直接下载 [releases/bydkz-v1.0.11.apk](releases/bydkz-v1.0.11.apk) 安装；
+- 直接下载 [releases/bydkz-v1.0.12.apk](releases/bydkz-v1.0.12.apk) 安装；
 - 或自行构建：
   ```bash
   cd android
@@ -144,7 +144,7 @@ BYDyuancheng-zhu/
 ├── assets/
 │   └── logo.svg                 # 矢量图标（篆体“宋”）
 ├── releases/
-│   └── bydkz-v1.0.11.apk         # 最新已签名 APK（不含任何密钥/地址）
+│   └── bydkz-v1.0.12.apk         # 最新已签名 APK（不含任何密钥/地址）
 ├── server/                      # 服务端（纯 Python 标准库）
 │   ├── bydkz/
 │   │   ├── wbsk.py              # WBSK 白盒 AES 信封（CN 版外层）

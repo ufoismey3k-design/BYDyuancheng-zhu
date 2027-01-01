@@ -446,7 +446,7 @@ public class ProximityService extends Service {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         return new NotificationCompat.Builder(this, CH)
                 .setSmallIcon(R.drawable.ic_check)
-                .setContentTitle("Bydkz 近场感应")
+                .setContentTitle("BYD远程 · 近场感应")
                 .setContentText(text)
                 .setContentIntent(pi)
                 .setOngoing(true)
