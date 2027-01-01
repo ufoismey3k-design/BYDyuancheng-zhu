@@ -62,7 +62,8 @@ GET http://<host>:8889/byd?id=<命令>&ts=<秒>&n=<随机串>&sign=<签名>
 
 | id | 功能 | id | 功能 |
 |---|---|---|---|
-| ssck / ssck1 | 实时车况 | sdcm / jscm | 锁车 / 解锁 |
+| ssck / ssck1 | 实时车况（ssck1 为 HTML 页，含车型/VIN） | sdcm / jscm | 锁车 / 解锁 |
+| car | 车型信息（VIN/车型/车系/配置/颜色/车牌） | check | 令牌自检 |
 | znpd / znpds | 智能锁/解锁 | jssd | 解锁上电 |
 | ktgb / ktdk9 | 熄火 / 开空调(25℃) | hbxk / hbxg | 开 / 关后备箱 |
 | sdmd / clsd | 双闪鸣笛 / 仅双闪 | cctq / gbcc | 降窗透气 / 关全车车窗 |

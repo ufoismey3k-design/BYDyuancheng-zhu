@@ -101,10 +101,33 @@ class Gateway:
         self._auth_lock = threading.Lock()
         self.lock = threading.Lock()
         self._last_ctrl = 0.0
+        self._meta = None
 
     def ensure_login(self):
         if not self.client.session:
             self.client.login()
+
+    def vehicle_meta(self) -> dict:
+        """车型信息（缓存）：车型名、车系、配置、颜色、车牌、VIN、购买时间等。"""
+        if self._meta is not None:
+            return self._meta
+        self.ensure_login()
+        cars = self.client.get_vehicles()
+        vin = self.vin or (cars[0].get("vin") if cars else "")
+        v = next((c for c in cars if c.get("vin") == vin), cars[0] if cars else {})
+        self._meta = {
+            "vin": v.get("vin") or vin,
+            "model": v.get("modelName") or v.get("autoAlias") or "",
+            "series": v.get("carSeries") or "",
+            "trim": v.get("cCarType") or "",
+            "style": v.get("autoStyleName") or "",
+            "color": v.get("autoOutColor") or "",
+            "plate": v.get("autoPlate") or "",
+            "bought": v.get("autoBoughtTime") or "",
+            "energy": v.get("energyType") or "",
+            "tbox_version": v.get("tboxVersion") or "",
+        }
+        return self._meta
 
     def ensure_vin(self) -> str:
         if self.vin:
@@ -146,6 +169,8 @@ class Gateway:
 
     def run(self, cmd: str) -> dict:
         cmd = cmd.lower()
+        if cmd == "car":
+            return self.vehicle_meta()
         if cmd in ("ssck", "ssck1"):
             return self.cmd_status()
         if cmd == "sdcm":
@@ -434,7 +459,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if cmd.lower() == "ssck1":
                 data = self.gateway.run("ssck")
-                page = render_status_html(data).encode("utf-8")
+                meta = None
+                try:
+                    meta = self.gateway.vehicle_meta()
+                except Exception:  # noqa: BLE001
+                    meta = None
+                page = render_status_html(data, meta).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(page)))
