@@ -33,7 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import client as api
 from .client import BydClient, BydConfig, BydError
 from .status_html import render_status_html, render_gps_html
-from . import geo, store, panel
+from . import geo, store, panel, tracker
 
 # 座椅控制参数模板（字段取自 exe 内的 controlParamsMap 字面量）
 _SEAT_TEMPLATE = {
@@ -116,6 +116,8 @@ class Gateway:
         self._nonces: dict = {}
         self._auth_lock = threading.Lock()
         self.lock = threading.Lock()
+        self.api_lock = threading.RLock()   # 串行化 BYD 接口调用（轨迹后台线程与请求线程共用登录态）
+        self.tracker = None                 # TrackRecorder，由 serve() 创建
         self._last_ctrl = 0.0
         self._meta = None
 
@@ -175,17 +177,35 @@ class Gateway:
     # 车控回执轮询：参考华为钱包车钥匙文档的超时口径——解闭锁/寻车 4 秒，车窗/后备箱/空调/座椅 15 秒
     _FAST_CMDS = {api.CMD_LOCK, api.CMD_UNLOCK, api.CMD_FIND_CAR, api.CMD_FLASH}
 
-    def cmd_gps(self) -> dict:
-        vin = self.ensure_vin()
-        self.ensure_login()
-        data = self._with_relogin(lambda: self.client.gps_info(vin))
+    def wake_track(self) -> None:
+        """任意外部请求（页面/车况/控车/近场蓝牙）唤醒轨迹记录器。"""
+        tr = self.tracker
+        if tr is not None:
+            try:
+                tr.wake()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def cmd_gps(self, source: str = "gps") -> dict:
+        if source != "track":
+            self.wake_track()
+        with self.api_lock:
+            vin = self.ensure_vin()
+            self.ensure_login()
+            data = self._with_relogin(lambda: self.client.gps_info(vin))
         try:
             if isinstance(data, dict):
-                store.record_position(self.base_dir, vin, data.get("latitude"), data.get("longitude"),
-                                      data.get("gpsTimeStamp"), "gps")
+                lat, lon = data.get("latitude"), data.get("longitude")
+                store.record_position(self.base_dir, vin, lat, lon, data.get("gpsTimeStamp"), source)
+                if self.tracker is not None:
+                    self.tracker.note_fix(lat, lon)
         except Exception:  # noqa: BLE001
             pass
         return data
+
+    def track_poll(self) -> dict:
+        """轨迹记录器专用：查一次定位并入库（不触发外部唤醒）。"""
+        return self.cmd_gps(source="track")
 
     def cmd_trips(self, day: str = "") -> dict:
         vin = self.ensure_vin()
@@ -208,6 +228,7 @@ class Gateway:
 
     def run(self, cmd: str) -> dict:
         cmd = cmd.lower()
+        self.wake_track()
         if cmd == "car":
             return self.vehicle_meta()
         if cmd in ("ssck", "ssck1"):
@@ -734,11 +755,16 @@ class Handler(BaseHTTPRequestHandler):
                         osm = geo.osm_fallback_tiles(lat, lon)
                     except Exception:  # noqa: BLE001
                         osm = None
+                tv = None
+                try:
+                    tv = tracker.build_track_view(self.gateway, data)
+                except Exception:  # noqa: BLE001
+                    tv = None
                 page = render_gps_html(
                     data, meta, address=address,
                     map_png_b64=base64.b64encode(png).decode("ascii") if png else "",
                     refresh_url=self._signed_path("gps1"),
-                    amap_uri=uri, has_key=bool(key), osm=osm,
+                    amap_uri=uri, has_key=bool(key), osm=osm, track=tv,
                 ).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -772,6 +798,15 @@ def serve(gateway: Gateway, host: str = "0.0.0.0", port: int = 8889):
     handler = type("BoundHandler", (Handler,), {"gateway": gateway})
     httpd = ThreadingHTTPServer((host, port), handler)
     print(f"本地控车 API 已启动: http://{host}:{port}/byd?id=ssck&sign=<sign>")
+    try:
+        tr = tracker.TrackRecorder(gateway)
+        gateway.tracker = tr
+        if tr.enabled:
+            tr.start()
+            print(f"轨迹记录器已启动: 行驶中每 {tr.moving_interval}s / 停车每 {tr.parked_interval}s / "
+                  f"停稳 {tr.park_after}s 后休眠 / 每日上限 {tr.daily_max} 次", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"轨迹记录器启动失败: {exc}", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

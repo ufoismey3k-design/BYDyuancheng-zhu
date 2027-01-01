@@ -5,6 +5,8 @@
     python -m bydkz.cli login           测试登录并列出车辆
     python -m bydkz.cli status          查询实时车况
     python -m bydkz.cli verify          验证控车密码
+    python -m bydkz.cli gps             查询一次车辆定位
+    python -m bydkz.cli track [天数]    查看本地自动记录的行程
     python -m bydkz.cli ctrl <command> [params_json]
     python -m bydkz.cli serve           启动本地 HTTP API（默认 8889）
     python -m bydkz.cli raw <endpoint> <inner_json>   调试任意接口
@@ -17,6 +19,7 @@ import configparser
 import json
 import os
 import sys
+import time
 
 from .client import BydClient, BydConfig, BydError
 from .secrets_vault import decrypt_dict, read_master
@@ -61,6 +64,14 @@ sign_mode = any
 sign_key =
 # 可选：仅允许这些来源 IP 访问，逗号分隔；留空=不限
 allowed_ips =
+# 轨迹记录器：行驶中每 track_moving 秒查一次定位，停车后降频到 track_parked 秒，
+# 停稳 track_park_after 秒后休眠（不再请求，等外部请求唤醒）；track_daily_max 为每日请求上限
+track_enabled = 1
+track_moving = 30
+track_parked = 300
+track_park_after = 1800
+track_wake_window = 600
+track_daily_max = 800
 """
 
 
@@ -124,6 +135,13 @@ def load_config(path: str = INI_PATH) -> tuple[BydConfig, dict]:
         "panel_secret": (s.get("panel_secret") or "").strip(),
         "panel_enabled": (s.get("panel_enabled") or "0").strip() in ("1", "true", "yes", "on"),
         "panel_allow_http": (s.get("panel_allow_http") or "0").strip() in ("1", "true", "yes", "on"),
+        "track_enabled": (s.get("track_enabled") or "1").strip().lower() in ("1", "true", "yes", "on"),
+        "track_moving": int((s.get("track_moving") or "30").strip() or 30),
+        "track_parked": int((s.get("track_parked") or "300").strip() or 300),
+        "track_park_after": int((s.get("track_park_after") or "1800").strip() or 1800),
+        "track_wake_window": int((s.get("track_wake_window") or "600").strip() or 600),
+        "track_daily_max": int((s.get("track_daily_max") or "800").strip() or 800),
+        "track_move_m": int((s.get("track_move_m") or "60").strip() or 60),
     }
     return cfg, server_opts
 
@@ -386,6 +404,28 @@ def main(argv: list[str] | None = None) -> int:
             vin = sopts["vin"] or cars[0]["vin"]
             data = c.poll_realtime(vin)
             print(json.dumps(data, ensure_ascii=False, indent=2)[:4000])
+            return 0
+
+        if cmd == "gps":
+            c = BydClient(cfg)
+            c.login()
+            cars = c.get_vehicles()
+            vin = sopts["vin"] or cars[0]["vin"]
+            data = c.gps_info(vin)
+            print(json.dumps({k: v for k, v in data.items() if k != "raw"}, ensure_ascii=False, indent=2))
+            return 0
+
+        if cmd == "track":
+            from . import store
+            base = os.path.dirname(os.path.abspath(INI_PATH)) or "."
+            store.init(base)
+            days = int(rest[0]) if rest and rest[0].isdigit() else 7
+            trips = store.derive_trips(store.positions_since(base, int(time.time()) - days * 86400))
+            print(f"最近 {days} 天本地行程: {len(trips)} 次")
+            for t in trips[-10:][::-1]:
+                st = time.strftime("%m-%d %H:%M", time.localtime(t["start_ts"]))
+                et = time.strftime("%H:%M", time.localtime(t["end_ts"]))
+                print(f"  {st}–{et}  {t['distance_km']:.1f} km  {t['duration_min']} 分钟  {t['point_count']} 个点")
             return 0
 
         if cmd == "verify":

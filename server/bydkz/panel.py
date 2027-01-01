@@ -136,6 +136,7 @@ th{color:#8b86a3;font-weight:600}
 .tilemap{position:relative;display:block;width:100%;aspect-ratio:1/1;border-radius:16px;overflow:hidden;background:#e8e6f0}
 .tilegrid{position:absolute;inset:0;display:grid;width:100%;height:100%}
 .tilegrid img{width:100%;height:100%;object-fit:cover;display:block}
+.tracksvg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 .pin{position:absolute;width:16px;height:16px;margin:-8px 0 0 -8px;border-radius:50%;background:#6A4DF0;border:3px solid #fff;box-shadow:0 0 0 6px rgba(106,77,240,.25)}
 .msg{padding:10px 14px;border-radius:12px;margin-bottom:12px;background:#e8f7ef;color:#1f7a52;font-weight:600}
 .err{padding:10px 14px;border-radius:12px;margin-bottom:12px;background:#fdeaea;color:#c0392b;font-weight:600}
@@ -346,6 +347,48 @@ def page_track(ctx: dict, csrf: str, msg: str = "", err: str = "") -> str:
         for t in trips
     ) or '<tr><td colspan="5" class="muted">暂无行程记录（行程接口可能为空或账号无行程权限）</td></tr>'
 
+    # ---- 本地自动记录的轨迹（tracker）----
+    from . import tracker as _tracker
+    from .status_html import _osm_track_html
+    tv = _safe(lambda: _tracker.build_track_view(gw, gps), {}) or {}
+    tst = _safe(lambda: gw.tracker.status(), {}) if getattr(gw, "tracker", None) else {}
+    state_txt = {"moving": "行驶中", "parked": "停车观察", "sleep": "休眠（等外部请求唤醒）",
+                 "capped": "已达今日上限", "idle": "空闲"}.get(tst.get("state"), tst.get("state") or "未启用")
+    sm = tv.get("summary") or {}
+    auto_rows = "".join(
+        f'<tr><td>{_ts(t.get("start_ts"))}</td><td>{_ts(t.get("end_ts"), "%H:%M")}</td>'
+        f'<td>{float(t.get("distance_km") or 0):.1f}</td><td>{int(t.get("duration_min") or 0)}</td><td>{int(t.get("point_count") or 0)}</td></tr>'
+        for t in (tv.get("trips") or [])[:15]
+    ) or '<tr><td colspan="5" class="muted">暂无本地行程（行驶时自动记录，停稳 30 分钟后休眠）</td></tr>'
+    tmap_left, tmap_right = "", ""
+    if tv.get("map_ok"):
+        if tv.get("osm") and tv["osm"].get("ok"):
+            tmap_left = _osm_track_html(tv["osm"], uri, "最近行程轨迹（绿点起点 / 红点终点）")
+        else:
+            tmap_left = '<div class="muted">免 key 地图不可用</div>'
+        if tv.get("amap_png_b64"):
+            tmap_right = (f'<a class="map" href="{_e(uri)}" target="_blank"><img src="data:image/png;base64,{tv["amap_png_b64"]}" alt="轨迹地图"></a>'
+                          '<div class="muted" style="margin-top:6px">高德地图 · 最近行程轨迹（绿点起点 / 红点终点）</div>')
+        else:
+            tmap_right = '<div class="muted">未配置高德 key 或高德轨迹图加载失败</div>'
+    track_section = ""
+    if tv.get("map_ok"):
+        track_section = f"""
+<div style="height:12px"></div>
+<div class="grid2">
+  <div class="card"><h3>最近行程轨迹 · 免 key 地图</h3>{tmap_left}</div>
+  <div class="card"><h3>最近行程轨迹 · 高德地图</h3>{tmap_right}</div>
+</div>"""
+    tracker_card = f"""
+<div style="height:12px"></div>
+<div class="card"><h3>本地轨迹（自动记录）</h3>
+  <div class="muted">记录器：{_e(state_txt)} · 今日 {int(sm.get('today_count') or 0)} 次 / {float(sm.get('today_km') or 0):.1f} km / {int(sm.get('today_min') or 0)} 分钟 · 今日定位请求 {int(tst.get('polls_today') or 0)}/{int(tst.get('daily_max') or 0)} 次</div>
+  {track_section}
+  <div style="height:10px"></div>
+  <table><tr><th>开始</th><th>结束</th><th>里程 km</th><th>时长 min</th><th>点数</th></tr>{auto_rows}</table>
+  <div class="muted" style="margin-top:6px">行驶中每 {int(tst.get('moving_interval') or 30)}s 记录一次；停车后降到每 {int(tst.get('parked_interval') or 300)}s；停稳 {int(tst.get('park_after') or 1800)}s 后休眠不再请求，打开轨迹页/车况/控车会唤醒。</div>
+</div>"""
+
     body = f"""{f'<div class="msg">{_e(msg)}</div>' if msg else ''}{f'<div class="err">{_e(err)}</div>' if err else ''}
 <div class="hero"><h1>车辆位置</h1><p>{_e(address or ('已定位' if has_fix else '暂无定位'))} · 更新 {_ts(gps.get('gpsTimeStamp') or 0, '%m-%d %H:%M:%S')}</p></div>
 <div class="grid2">
@@ -361,12 +404,12 @@ def page_track(ctx: dict, csrf: str, msg: str = "", err: str = "") -> str:
     {f'<a class="btn" href="{_e(uri)}" target="_blank">在高德地图打开</a>' if uri else ''}
     <form method="post" action="/panel/action"><input type="hidden" name="csrf" value="{_e(csrf)}"><input type="hidden" name="cmd" value="trips"><button>🚗 拉取行程报表</button></form>
   </div>
-</div>
+</div>{tracker_card}
 <div style="height:12px"></div>
 <div class="card"><h3>定位历史（最近 30 条，仅本机保存）</h3>
 <table><tr><th>记录时间</th><th>纬度</th><th>经度</th><th>车端 GPS 时间</th><th>来源</th></tr>{pos_rows}</table></div>
 <div style="height:12px"></div>
-<div class="card"><h3>行程记录</h3>
+<div class="card"><h3>行程记录（比亚迪云端报表）</h3>
 <table><tr><th>日期</th><th>开始</th><th>结束</th><th>里程 km</th><th>时长 min</th></tr>{trip_rows}</table></div>"""
     return _layout("位置/轨迹", "track", body, csrf)
 

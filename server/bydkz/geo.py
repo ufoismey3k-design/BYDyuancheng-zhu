@@ -176,3 +176,104 @@ def osm_fallback_tiles(lat, lon, zoom: int = 16, radius: int = 1) -> dict:
         "left_pct": round(px / total * 100.0, 2),
         "top_pct": round(py / total * 100.0, 2),
     }
+
+
+def _downsample(pts: list, max_n: int = 120) -> list:
+    """等距抽稀，保留首尾点。"""
+    if len(pts) <= max_n:
+        return list(pts)
+    step = (len(pts) - 1) / float(max_n - 1)
+    idx = sorted({int(round(i * step)) for i in range(max_n)})
+    return [pts[i] for i in idx]
+
+
+def osm_track_tiles(points, span: int = 3, max_zoom: int = 17) -> dict:
+    """把轨迹点铺到 span×span 张免 key 瓦片上（自动选缩放级别），并给出各点在画布中的百分比坐标。
+
+    返回 {"ok","zoom","span","tiles":[{"dx","dy"(0 起),"b64"}],"points_pct":[(x%,y%),...]}；
+    points_pct 可直接按 0-100 的 viewBox 叠加 SVG 折线。
+    """
+    pts = []
+    for p in points or []:
+        try:
+            lat_f, lon_f = float(p[0]), float(p[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if lat_f == 0 and lon_f == 0:
+            continue
+        pts.append((max(-85.0, min(85.0, lat_f)), lon_f))
+    if not pts:
+        return {"ok": False}
+    span = max(2, min(6, int(span)))
+    if len(pts) == 1:
+        base = osm_fallback_tiles(pts[0][0], pts[0][1], zoom=16, radius=(span - 1) // 2)
+        if base.get("ok"):
+            base["points_pct"] = [(base.get("left_pct", 50.0), base.get("top_pct", 50.0))]
+        return base
+    lats = [p[0] for p in pts]
+    lons = [p[1] for p in pts]
+    min_lat, max_lat, min_lon, max_lon = min(lats), max(lats), min(lons), max(lons)
+    z = int(max_zoom)
+    while z > 9:
+        x0, y0 = _lonlat_to_tile(max_lat, min_lon, z)
+        x1, y1 = _lonlat_to_tile(min_lat, max_lon, z)
+        if (x1 - x0) <= span - 0.9 and (y1 - y0) <= span - 0.9:
+            break
+        z -= 1
+    x0, y0 = _lonlat_to_tile(max_lat, min_lon, z)
+    x1, y1 = _lonlat_to_tile(min_lat, max_lon, z)
+    tx0 = int(math.floor((x0 + x1) / 2.0 - span / 2.0))
+    ty0 = int(math.floor((y0 + y1) / 2.0 - span / 2.0))
+    n = 2 ** z
+    coords = []
+    for dy in range(span):
+        for dx in range(span):
+            ty = ty0 + dy
+            if ty < 0 or ty >= n:
+                continue
+            coords.append((dx, dy, (tx0 + dx) % n, ty))
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(9, max(1, len(coords)))) as pool:
+        b64_list = list(pool.map(lambda c: _tile_b64(z, c[2], c[3]), coords))
+    tiles = []
+    ok_any = False
+    for (dx, dy, tx, ty), b64 in zip(coords, b64_list):
+        if b64:
+            ok_any = True
+        tiles.append({"dx": dx, "dy": dy, "b64": b64})
+    if not ok_any:
+        return {"ok": False}
+    pct = []
+    for lat_f, lon_f in pts:
+        xf, yf = _lonlat_to_tile(lat_f, lon_f, z)
+        pct.append((round((xf - tx0) / span * 100.0, 2), round((yf - ty0) / span * 100.0, 2)))
+    return {"ok": True, "zoom": z, "span": span, "tiles": tiles, "points_pct": pct}
+
+
+def amap_static_track_png(points, key: str, size: str = "750*420", timeout: float = 8.0) -> bytes:
+    """高德静态地图轨迹：paths 折线 + 起终点标记；省略 location/zoom 由高德按轨迹范围自动适配。
+
+    paths 样式为位置参数：weight,color,transparency,fillcolor,fillTransparency（见高德静态地图文档）。
+    """
+    if not key:
+        return b""
+    pts = []
+    for p in points or []:
+        try:
+            lat_f, lon_f = float(p[0]), float(p[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if lat_f == 0 and lon_f == 0:
+            continue
+        pts.append((lat_f, lon_f))
+    if len(pts) < 2:
+        return b""
+    pts = _downsample(pts, 100)
+    path = "5,0x6A4DF0,1,,:" + ";".join(f"{lon:.6f},{lat:.6f}" for lat, lon in pts)
+    markers = (f"mid,0x2BB673,A:{pts[0][1]:.6f},{pts[0][0]:.6f}|"
+               f"mid,0xE14D4D,B:{pts[-1][1]:.6f},{pts[-1][0]:.6f}")
+    q = urllib.parse.urlencode({"size": size, "scale": 1, "paths": path, "markers": markers, "key": key})
+    raw, ct = _fetch(f"{_STATIC}?{q}", timeout=timeout)
+    if raw and "image" in ct.lower():
+        return raw
+    return b""

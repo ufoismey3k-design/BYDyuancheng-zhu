@@ -4,15 +4,17 @@ vin =
 target_brand = 2          # 1 王朝 / 2 海洋 / 3 腾势 / 4 仰望 / 5 方程豹
 is_owner = 0              # 1=车主本人  0=授权账号(identifierType 用 1)
 autotype = 宋PLUS EV      # 车系名，车控请求的 autoType
-devicename = MI 15 ULTRA
+# 设备指纹：留空时由 load_config 每次启动随机生成；建议像 install.sh 一样生成一次固定保存，
+# 不要沿用原版 exe 的默认指纹（MI 15 ULTRA），默认指纹被多人共用容易触发风控
+devicename = XIAOMI 15
 imei_md5 =
 imei =
-mac = unknown
-model = unknown
-mod = unknown
+mac = 00:00:00:00:00:00
+model = XIAOMI
+mod = Xiaomi
 mobile_brand = XIAOMI
-mobile_model = XIAOMI MI 15 ULTRA
-sdk = unknown
+mobile_model = XIAOMI 15
+sdk = 35
 os_version = 35
 network_operator = 无
 
@@ -24,6 +26,14 @@ sign_key =                # 单令牌回退用；正常走 tokens.json
 allow_raw = 0
 arm_seconds = 120         # 危险指令二次确认窗口(秒)
 allowed_ips =
-# 可选：高德开放平台「Web服务」key，用于 gps1 定位页（静态地图+逆地理地址）；留空则用免 key 简易地图
+# 可选：高德开放平台「Web服务」key，用于 gps1 定位页（静态地图+逆地理地址+轨迹折线）；留空则用免 key 简易地图
 # 设置方式：python3 -m bydkz.cli amap <key>（或环境变量 BYDKZ_AMAP_KEY）
 amap_key =
+# 轨迹记录器（默认开启）：行驶中每 track_moving 秒定位一次；停车后降频到 track_parked 秒；
+# 停稳 track_park_after 秒后休眠（不再请求，等打开轨迹页/车况/控车唤醒）；track_daily_max 为每日请求上限
+track_enabled = 1
+track_moving = 30
+track_parked = 300
+track_park_after = 1800
+track_wake_window = 600
+track_daily_max = 800

@@ -63,15 +63,16 @@ vin =
 target_brand = 2
 is_owner = 0
 autotype = 宋PLUS EV
-devicename = MI 15 ULTRA
+# 设备指纹：每次安装随机生成唯一值（不要沿用原版 exe 的默认 MI 15 ULTRA 指纹，容易被风控）
+devicename = XIAOMI 15
 imei_md5 = {secrets.token_hex(16).upper()}
-imei = {secrets.token_hex(8).upper()}
-mac = unknown
-model = unknown
-mod = unknown
+imei = 86{''.join(str(secrets.randbelow(10)) for _ in range(13))}
+mac = 00:00:00:00:00:00
+model = XIAOMI
+mod = Xiaomi
 mobile_brand = XIAOMI
-mobile_model = XIAOMI MI 15 ULTRA
-sdk = unknown
+mobile_model = XIAOMI 15
+sdk = 35
 os_version = 35
 network_operator = 无
 
@@ -88,6 +89,14 @@ arm_seconds = 120
 allowed_ips =
 # 可选：高德开放平台「Web服务」key（定位页地图+地址）；留空则用免 key 简易地图
 amap_key = {amap_key}
+# 轨迹记录器（默认开启）：行驶中每 track_moving 秒定位一次；停车后降频到 track_parked 秒；
+# 停稳 track_park_after 秒后休眠（不再请求，等打开轨迹页/车况/控车唤醒）；track_daily_max 为每日请求上限
+track_enabled = 1
+track_moving = 30
+track_parked = 300
+track_park_after = 1800
+track_wake_window = 600
+track_daily_max = 800
 # Web 面板默认关闭（安全）：等域名 HTTPS 反代就绪后，执行
 #   python3 -m bydkz.cli admin <密码> && python3 -m bydkz.cli panel on && systemctl restart bydkz
 panel_enabled = 0

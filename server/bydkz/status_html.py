@@ -390,13 +390,55 @@ def render_status_html(d: dict, meta: dict | None = None) -> str:
 
 # ---------------------------------------------------------------- 定位页 gps1
 
+def _hm(ts) -> str:
+    try:
+        t = int(ts)
+    except (TypeError, ValueError):
+        return "--"
+    if t <= 0:
+        return "--"
+    return time.strftime("%H:%M", time.gmtime(t + 8 * 3600))
+
+
+def _osm_track_html(osm: dict, link: str, tip: str) -> str:
+    """免 key 瓦片 + SVG 折线叠加（起绿终红）。"""
+    span = int(osm.get("span") or 3)
+    cells = []
+    for t in osm.get("tiles") or []:
+        if not t.get("b64"):
+            continue
+        cells.append(f'<img src="data:image/png;base64,{t["b64"]}" '
+                     f'style="grid-column:{int(t.get("dx", 0)) + 1};grid-row:{int(t.get("dy", 0)) + 1}" alt="" />')
+    pct = osm.get("points_pct") or []
+    svg = ""
+    if pct:
+        pts = " ".join(f"{x:.2f},{y:.2f}" for x, y in pct)
+        sx, sy = pct[0]
+        ex, ey = pct[-1]
+        svg = ('<svg class="tracksvg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">'
+               f'<polyline points="{pts}" fill="none" stroke="#6A4DF0" stroke-width="2.6" stroke-linejoin="round" '
+               'stroke-linecap="round" vector-effect="non-scaling-stroke" />'
+               f'<circle cx="{sx:.2f}" cy="{sy:.2f}" r="2.6" fill="#2BB673" stroke="#fff" stroke-width="0.8" />'
+               f'<circle cx="{ex:.2f}" cy="{ey:.2f}" r="2.6" fill="#E14D4D" stroke="#fff" stroke-width="0.8" />'
+               '</svg>')
+    grid = (f'<div class="tilegrid" style="grid-template-columns:repeat({span},1fr);grid-template-rows:repeat({span},1fr)">'
+            + "".join(cells) + '</div>')
+    if link:
+        open_tag, close_tag = f'<a href="{_esc(link)}" target="_blank" rel="noopener" class="tilemap">', '</a>'
+    else:
+        open_tag, close_tag = '<div class="tilemap">', '</div>'
+    return (open_tag + grid + svg + close_tag
+            + f'<div class="map-tip">{_esc(tip)} · 简易地图 © OpenStreetMap contributors · © CARTO</div>')
+
+
 def render_gps_html(gps: dict, meta: dict | None = None, address: str = "", map_png_b64: str = "",
                     refresh_url: str = "", amap_uri: str = "", has_key: bool = False,
-                    osm: dict | None = None) -> str:
+                    osm: dict | None = None, track: dict | None = None) -> str:
     """gps1：把车辆定位渲染成手机友好的 HTML 页面。
 
     有高德 key：高德静态地图 + 逆地理中文地址；
     无 key：免 key 兜底（CARTO/OSM 瓦片拼的简易地图）+ 经纬度 + 高德打开链接。
+    track：本地轨迹汇总（有 >=2 个轨迹点时优先画轨迹地图 + 今日统计 + 最近行程）。
     """
     if not isinstance(gps, dict):
         gps = {}
@@ -427,7 +469,17 @@ def render_gps_html(gps: dict, meta: dict | None = None, address: str = "", map_
     vin_line = f"VIN {vin}" if vin else ""
 
     map_html = ""
-    if map_png_b64:
+    track_map = ""
+    if track and track.get("map_ok") and len(track.get("points") or []) >= 2:
+        if track.get("amap_png_b64"):
+            track_map = (f'<a href="{_esc(amap_uri)}" target="_blank" rel="noopener" class="map">'
+                         f'<img src="data:image/png;base64,{track["amap_png_b64"]}" alt="最近行程轨迹" /></a>'
+                         '<div class="map-tip">高德地图 · 最近行程轨迹（绿点起点 / 红点终点）</div>')
+        elif track.get("osm") and track["osm"].get("ok"):
+            track_map = _osm_track_html(track["osm"], amap_uri, "最近行程轨迹（绿点起点 / 红点终点）")
+    if track_map:
+        map_html = track_map
+    elif map_png_b64:
         map_html = (f'<a href="{_esc(amap_uri)}" target="_blank" rel="noopener" class="map">'
                     f'<img src="data:image/png;base64,{map_png_b64}" alt="车辆位置地图" /></a>'
                     f'<div class="map-tip">高德地图 · 点击可在高德地图中打开</div>')
@@ -458,6 +510,28 @@ def render_gps_html(gps: dict, meta: dict | None = None, address: str = "", map_
     refresh_html = f'<a class="btn" href="{_esc(refresh_url)}">🔄 刷新定位</a>' if refresh_url else ""
     open_html = f'<a class="btn primary" href="{_esc(amap_uri)}" target="_blank" rel="noopener">📍 在高德地图打开</a>' if amap_uri else ""
 
+    track_html = ""
+    if track:
+        sm = track.get("summary") or {}
+        t_rows = "".join([
+            _row("今日行程", f"{int(sm.get('today_count') or 0)} 次"),
+            _row("今日里程", f"{float(sm.get('today_km') or 0):.1f} km"),
+            _row("今日时长", f"{int(sm.get('today_min') or 0)} 分钟"),
+            _row("今日轨迹点", f"{int(sm.get('today_points') or 0)} 个"),
+        ])
+        trips = track.get("trips") or []
+        t_list = "".join(
+            f'<div class="trow"><span class="tt">{_hm(t.get("start_ts"))}–{_hm(t.get("end_ts"))}</span>'
+            f'<b>{float(t.get("distance_km") or 0):.1f} km</b>'
+            f'<span class="tm">{int(t.get("duration_min") or 0)} 分钟</span></div>'
+            for t in trips[:6]
+        ) or '<div class="trow muted">暂无行程（行驶时自动记录，停稳 30 分钟后休眠）</div>'
+        track_html = f"""
+  <div class="sec">今日轨迹</div>
+  <div class="rows">{t_rows}</div>
+  <div class="sec">最近行程</div>
+  <div class="tlist">{t_list}</div>"""
+
     body = f"""
 <div class="wrap">
   <div class="hero">
@@ -466,7 +540,7 @@ def render_gps_html(gps: dict, meta: dict | None = None, address: str = "", map_
     <div class="hero-m">{_esc(meta_line)}{('<br>' + _esc(vin_line)) if vin_line else ''}</div>
   </div>
   {map_html}
-  <div class="actions">{refresh_html}{open_html}</div>
+  <div class="actions">{refresh_html}{open_html}</div>{track_html}
   <div class="sec">定位信息</div>
   <div class="rows">
     {_row("纬度", lat_s)}
@@ -482,12 +556,19 @@ def render_gps_html(gps: dict, meta: dict | None = None, address: str = "", map_
 .tilemap{position:relative;display:block;width:100%;aspect-ratio:1/1;border-radius:16px;overflow:hidden;background:#e8e6f0;box-shadow:0 2px 8px rgba(31,27,46,.08)}
 .tilegrid{position:absolute;inset:0;display:grid;width:100%;height:100%}
 .tilegrid img{width:100%;height:100%;display:block;object-fit:cover}
+.tracksvg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 .pin{position:absolute;width:16px;height:16px;margin:-8px 0 0 -8px;border-radius:50%;background:#6A4DF0;border:3px solid #fff;box-shadow:0 0 0 6px rgba(106,77,240,.25),0 2px 8px rgba(0,0,0,.35)}
 .map-tip{font-size:11px;color:#a7a2bd;text-align:center;margin-top:6px;line-height:1.6}
 .nomap{background:#fff;border-radius:16px;padding:18px 14px;color:#6e6985;font-size:13px;line-height:1.8;box-shadow:0 2px 8px rgba(31,27,46,.05)}
 .actions{display:flex;gap:10px;margin-top:12px}
 .actions .btn{flex:1;display:block;text-align:center;padding:11px 10px;border-radius:14px;font-size:14px;font-weight:600;background:#fff;color:#5b3df5;box-shadow:0 2px 8px rgba(31,27,46,.06);text-decoration:none}
 .actions .btn.primary{background:linear-gradient(135deg,#6a4df0,#8f7bff);color:#fff}
+.tlist{background:#fff;border-radius:16px;padding:4px 14px;box-shadow:0 2px 8px rgba(31,27,46,.05)}
+.trow{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid #f0edf8;font-size:13px}
+.trow:last-child{border-bottom:none}
+.trow .tt{color:#6e6985;flex:1}
+.trow b{font-weight:700;color:#1f1b2e}
+.trow .tm{color:#8b86a3;flex:none}
 """
     return ('<!doctype html><html><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'

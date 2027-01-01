@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -76,7 +77,7 @@ def init(base_dir: str) -> None:
 
 
 def record_position(base_dir: str, vin: str, lat, lon, gps_ts=None, source: str = "gps") -> bool:
-    """记录一次定位；与上一条坐标几乎相同（<1e-4 度）且 10 分钟内则不重复写。返回是否写入。"""
+    """记录一次定位；与上一条坐标几乎相同（<1e-4 度）且 1 小时内则不重复写。返回是否写入。"""
     try:
         lat_f, lon_f = float(lat), float(lon)
     except (TypeError, ValueError):
@@ -92,7 +93,7 @@ def record_position(base_dir: str, vin: str, lat, lon, gps_ts=None, source: str 
         con = _conn(base_dir)
         try:
             row = con.execute("SELECT lat, lon, ts FROM positions WHERE vin=? ORDER BY id DESC LIMIT 1", (vin,)).fetchone()
-            if row and now - int(row["ts"]) < 600 and abs(float(row["lat"]) - lat_f) < 1e-4 and abs(float(row["lon"]) - lon_f) < 1e-4:
+            if row and now - int(row["ts"]) < 3600 and abs(float(row["lat"]) - lat_f) < 1e-4 and abs(float(row["lon"]) - lon_f) < 1e-4:
                 return False
             con.execute("INSERT INTO positions(vin, ts, lat, lon, gps_ts, source) VALUES(?,?,?,?,?,?)",
                         (vin, now, lat_f, lon_f, gts, source))
@@ -191,6 +192,103 @@ def stats(base_dir: str) -> dict:
             return {"positions": 0, "trips": 0, "db_bytes": 0}
         finally:
             con.close()
+
+
+def positions_since(base_dir: str, since_ts: int, limit: int = 20000) -> list[dict]:
+    """按时间升序取某时刻之后的定位点（用于行程切分）。"""
+    with _LOCK:
+        con = _conn(base_dir)
+        try:
+            rows = con.execute(
+                "SELECT id, vin, ts, lat, lon, gps_ts, source FROM positions WHERE ts >= ? ORDER BY ts ASC, id ASC LIMIT ?",
+                (int(since_ts), int(limit)),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        except sqlite3.Error:
+            return []
+        finally:
+            con.close()
+
+
+def kv_get(base_dir: str, key: str, default: str = "") -> str:
+    with _LOCK:
+        con = _conn(base_dir)
+        try:
+            row = con.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
+            return str(row["v"]) if row and row["v"] is not None else default
+        except sqlite3.Error:
+            return default
+        finally:
+            con.close()
+
+
+def kv_set(base_dir: str, key: str, value) -> None:
+    with _LOCK:
+        con = _conn(base_dir)
+        try:
+            con.execute("INSERT INTO kv(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (key, str(value)))
+            con.commit()
+        except sqlite3.Error:
+            pass
+        finally:
+            con.close()
+
+
+def haversine_m(lat1, lon1, lat2, lon2) -> float:
+    """两点球面距离（米）。"""
+    try:
+        p1, p2 = math.radians(float(lat1)), math.radians(float(lat2))
+        dphi = p2 - p1
+        dl = math.radians(float(lon2) - float(lon1))
+        a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+        return 2 * 6371000.0 * math.asin(min(1.0, math.sqrt(a)))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def derive_trips(points: list[dict], gap_sec: int = 1800, min_km: float = 0.2) -> list[dict]:
+    """把按时间升序的定位点切分成行程：相邻点间隔 > gap_sec 视为停车并断开；累计里程 >= min_km 才算一次行程。"""
+    trips: list[dict] = []
+    cur: list[dict] = []
+    prev = None
+
+    def flush():
+        nonlocal cur
+        if len(cur) >= 2:
+            dist = 0.0
+            for a, b in zip(cur, cur[1:]):
+                dist += haversine_m(a["lat"], a["lon"], b["lat"], b["lon"])
+            km = dist / 1000.0
+            if km >= min_km:
+                first, last = cur[0], cur[-1]
+                trips.append({
+                    "start_ts": int(first["ts"]),
+                    "end_ts": int(last["ts"]),
+                    "distance_km": round(km, 2),
+                    "duration_min": max(1, int(round((int(last["ts"]) - int(first["ts"])) / 60.0))),
+                    "point_count": len(cur),
+                    "start_lat": float(first["lat"]),
+                    "start_lon": float(first["lon"]),
+                    "end_lat": float(last["lat"]),
+                    "end_lon": float(last["lon"]),
+                    "points": [(float(p["lat"]), float(p["lon"]), int(p["ts"])) for p in cur],
+                })
+        cur = []
+
+    for p in points or []:
+        try:
+            lat_f, lon_f = float(p.get("lat")), float(p.get("lon"))
+        except (TypeError, ValueError):
+            continue
+        if lat_f == 0 and lon_f == 0:
+            continue
+        item = {"ts": int(p.get("ts") or 0), "lat": lat_f, "lon": lon_f}
+        if prev is not None and item["ts"] - prev["ts"] > gap_sec:
+            flush()
+        cur.append(item)
+        prev = item
+    flush()
+    return trips
 
 
 def _num(v):
