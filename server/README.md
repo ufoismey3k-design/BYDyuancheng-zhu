@@ -86,3 +86,23 @@ GET http://<host>:8889/byd?id=<命令>&ts=<秒>&n=<随机串>&sign=<签名>
 预约充电（`/control/smartCharge/*`）、行程/轨迹报表（`/tripReport/*`，接口路径已确认，参数待接）、签到（`/club/sea/commonUc/activity/sign/signIn`）、高温消毒指令。
 
 协议与致谢：CN 版 WBSK 白盒信封与接口协议参考公开逆向项目 [BYD-re](https://github.com/pneuma6/BYD-re)。
+
+## Web 面板（/panel）
+
+服务端自带一个管理面板，和 API 同端口（默认 `http://127.0.0.1:8889/panel`）：
+
+- 页面：概览 / 控车 / 位置·轨迹（左免 key 简易地图 + 右高德地图）/ 设备管理（令牌列表 + 服务端虚拟设备指纹）/ 系统（配置、日志、轨迹库统计）；
+- 首次使用需设置管理密码（仅服务器本机执行）：
+  ```bash
+  python3 -m bydkz.cli admin <至少6位密码>   # 写入 bydkz.ini 的 admin_hash + panel_secret
+  python3 -m bydkz.cli admin off             # 关闭面板登录
+  systemctl restart bydkz
+  ```
+- 登录后下发 HMAC 签名 HttpOnly Cookie（12 小时有效）+ CSRF token，写操作校验 CSRF；密码 PBKDF2-HMAC-SHA256；连续输错 5 次锁 10 分钟；
+- **安全建议**：面板走明文 HTTP 时不要在公网直接访问，推荐 SSH 隧道 `ssh -L 8889:127.0.0.1:8889 root@<主机>` 后打开 `http://127.0.0.1:8889/panel`，或等域名 HTTPS 反代后再公网使用。
+
+## 轨迹与位置存储
+
+- `track.db`（SQLite，0600，位于 bydkz 目录）：`positions` 记录每次查询定位时的经纬度/GPS 时间（同一位置 10 分钟内不重复写，保留 365 天）；`trips` 记录 `/tripReport/list` 行程（保留 730 天，当前授权账号可能返回空）；
+- 不做后台轮询定位（避免唤醒车辆耗电）；只在打开定位页/面板时刷新；
+- 数据只存在自己的服务器，不上传任何第三方；面板里展示的令牌与 key 均脱敏。

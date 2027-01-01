@@ -33,7 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import client as api
 from .client import BydClient, BydConfig, BydError
 from .status_html import render_status_html, render_gps_html
-from . import geo
+from . import geo, store, panel
 
 # 座椅控制参数模板（字段取自 exe 内的 controlParamsMap 字面量）
 _SEAT_TEMPLATE = {
@@ -89,13 +89,22 @@ class Gateway:
 
     def __init__(self, cfg: BydConfig, vin: str = "", sign_mode: str = "hmac", sign_key: str = "",
                  allowed_ips: str = "", allow_raw: bool = False, arm_seconds: int = 120,
-                 tokens: list | None = None, amap_key: str = ""):
+                 tokens: list | None = None, amap_key: str = "", base_dir: str = "",
+                 opts: dict | None = None, admin_hash: str = "", panel_secret: str = ""):
         self.cfg = cfg
         self.client = BydClient(cfg)
         self.vin = vin
         self.sign_mode = sign_mode
         self.tokens = tokens or []          # [{name, token, enabled}]
         self.amap_key = (amap_key or "").strip()  # 高德 Web 服务 key（可选，用于 gps1 定位页）
+        self.base_dir = base_dir or "."
+        self.opts = opts or {}
+        self.admin_hash = admin_hash or ""
+        self.panel_secret = panel_secret or ""
+        try:
+            store.init(self.base_dir)
+        except Exception:  # noqa: BLE001
+            pass
         self.sign_key = sign_key or cfg.pin
         self.allowed_ips = {ip.strip() for ip in allowed_ips.split(",") if ip.strip()}
         self.allow_raw = allow_raw
@@ -166,7 +175,25 @@ class Gateway:
     def cmd_gps(self) -> dict:
         vin = self.ensure_vin()
         self.ensure_login()
-        return self._with_relogin(lambda: self.client.gps_info(vin))
+        data = self._with_relogin(lambda: self.client.gps_info(vin))
+        try:
+            if isinstance(data, dict):
+                store.record_position(self.base_dir, vin, data.get("latitude"), data.get("longitude"),
+                                      data.get("gpsTimeStamp"), "gps")
+        except Exception:  # noqa: BLE001
+            pass
+        return data
+
+    def cmd_trips(self, day: str = "") -> dict:
+        vin = self.ensure_vin()
+        self.ensure_login()
+        trips = self._with_relogin(lambda: self.client.trip_list(vin, day=day))
+        added = 0
+        try:
+            added = store.save_trips(self.base_dir, vin, trips)
+        except Exception:  # noqa: BLE001
+            pass
+        return {"fetched": len(trips), "added": added, "trips": trips[:20]}
 
     def cmd_control(self, command: str, params: dict | None = None) -> dict:
         vin = self.ensure_vin()
@@ -230,6 +257,8 @@ class Gateway:
             return self.cmd_control(api.CMD_SEAT, seat_params(copilotHeat=3))
         if cmd in ("gps", "cxwz", "cxwz1"):
             return self.cmd_gps()
+        if cmd == "trips":
+            return self.cmd_trips()
         if cmd in ("yycd", "yygb", "jszk", "jsyk", "jlxc", "jsxc"):
             raise BydError(f"命令 {cmd} 尚未实现（需要抓包校准接口）", "NOT_IMPL")
         raise BydError(f"未知命令: {cmd}", "UNKNOWN_CMD")
@@ -427,9 +456,176 @@ class Handler(BaseHTTPRequestHandler):
         with self._fail_lock:
             self._fails.pop(ip, None)
 
+    # ---------------- Web 面板（/panel） ----------------
+
+    def _send_html(self, html: str, status: int = 200, extra_headers: list | None = None):
+        data = html.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        for k, v in (extra_headers or []):
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _redirect(self, location: str, extra_headers: list | None = None):
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        for k, v in (extra_headers or []):
+            self.send_header(k, v)
+        self.end_headers()
+
+    def _panel_cookie(self) -> str:
+        raw = self.headers.get("Cookie") or ""
+        for part in raw.split(";"):
+            if "=" in part:
+                k, v = part.strip().split("=", 1)
+                if k == panel.COOKIE_NAME:
+                    return v
+        return ""
+
+    def _panel_ctx(self, qs: dict) -> dict:
+        gw = self.gateway
+        return {"gw": gw, "cfg": gw.cfg, "opts": gw.opts, "base_dir": gw.base_dir, "query": qs}
+
+    _panel_fail: dict = {}
+    _panel_fail_lock = threading.Lock()
+
+    def _panel_get(self, parsed, qs):
+        gw = self.gateway
+        if not gw.admin_hash or not gw.panel_secret:
+            self._send_html(panel.no_admin_page())
+            return
+        csrf = panel.parse_cookie(gw.panel_secret, self._panel_cookie())
+        path = parsed.path.rstrip("/") or "/panel"
+        if path in ("/panel", "/panel/home") and csrf is None:
+            self._send_html(panel.login_page())
+            return
+        if path == "/panel/logout":
+            self._redirect("/panel", [("Set-Cookie", f"{panel.COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")])
+            return
+        if csrf is None:
+            self._send_html(panel.login_page())
+            return
+        page = path.split("/")[-1] if path != "/panel" else "home"
+        msg = (qs.get("msg") or [""])[0]
+        err = (qs.get("err") or [""])[0]
+        ctx = self._panel_ctx(qs)
+        renderers = {
+            "home": panel.page_home,
+            "control": panel.page_control,
+            "track": panel.page_track,
+            "devices": panel.page_devices,
+            "system": panel.page_system,
+        }
+        fn = renderers.get(page)
+        if fn is None:
+            self._redirect("/panel/home")
+            return
+        try:
+            html = fn(ctx, csrf, msg=msg, err=err)
+        except Exception as exc:  # noqa: BLE001
+            html = panel.page_home(ctx, csrf, err=f"页面渲染失败: {exc}")
+        self._send_html(html)
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if not parsed.path.startswith("/panel"):
+            self._send_json({"code": 404, "msg": "not found"}, 404)
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        body = self.rfile.read(min(length, 64 * 1024)).decode("utf-8", "replace")
+        form = urllib.parse.parse_qs(body)
+        gw = self.gateway
+        if not gw.admin_hash or not gw.panel_secret:
+            self._send_html(panel.no_admin_page())
+            return
+        if parsed.path == "/panel/login":
+            pwd = (form.get("password") or [""])[0]
+            ip = self._client_ip()
+            now = time.time()
+            with self._panel_fail_lock:
+                rec = self._panel_fail.get(ip)
+                if rec and rec[2] > now:
+                    self._send_html(panel.login_page("尝试次数过多，请稍后再试"))
+                    return
+            if panel.verify_password(pwd, gw.admin_hash):
+                with self._panel_fail_lock:
+                    self._panel_fail.pop(ip, None)
+                cookie, _ = panel.make_cookie(gw.panel_secret)
+                self._redirect("/panel/home", [(
+                    "Set-Cookie",
+                    f"{panel.COOKIE_NAME}={cookie}; Path=/; Max-Age={panel.SESSION_TTL}; HttpOnly; SameSite=Strict",
+                )])
+                return
+            with self._panel_fail_lock:
+                rec = self._panel_fail.get(ip) or [now, 0, 0.0]
+                if now - rec[0] > 600:
+                    rec = [now, 0, 0.0]
+                rec[1] += 1
+                if rec[1] >= 5:
+                    rec[2] = now + 600
+                    rec[1] = 0
+                self._panel_fail[ip] = rec
+            self._send_html(panel.login_page("密码错误"))
+            return
+        if parsed.path == "/panel/action":
+            csrf = panel.parse_cookie(gw.panel_secret, self._panel_cookie())
+            if csrf is None:
+                self._send_html(panel.login_page("请先登录"))
+                return
+            if not hmac.compare_digest(csrf, (form.get("csrf") or [""])[0]):
+                self._send_html(panel.login_page("CSRF 校验失败，请重新登录"))
+                return
+            cmd = (form.get("cmd") or [""])[0].strip()
+            allowed = {
+                "jscm", "jssd", "sdcm", "sdmd", "clsd", "cctq", "gbcc", "hbxk", "hbxg",
+                "ktdk9", "ktgb", "ztfk", "ztfg", "zjrk", "zjrg", "ftfk", "ftfg", "fjrk", "fjrg",
+                "gps", "trips",
+            }
+            back = "/panel/home"
+            ref = self.headers.get("Referer") or ""
+            if ref:
+                try:
+                    rp = urllib.parse.urlparse(ref).path
+                    if rp.startswith("/panel/"):
+                        back = rp
+                except Exception:  # noqa: BLE001
+                    pass
+            if cmd not in allowed:
+                self._redirect(back + "?err=" + urllib.parse.quote(f"不支持的指令: {cmd}"))
+                return
+            try:
+                if cmd == "gps":
+                    gw.cmd_gps()
+                    msg = "定位已刷新"
+                elif cmd == "trips":
+                    r = gw.cmd_trips()
+                    msg = f"行程拉取完成：接口返回 {r.get('fetched', 0)} 条，新增入库 {r.get('added', 0)} 条"
+                else:
+                    gw.run(cmd)
+                    msg = f"指令 {cmd} 已执行"
+                self._redirect(back + "?msg=" + urllib.parse.quote(msg))
+            except Exception as exc:  # noqa: BLE001
+                self._redirect(back + "?err=" + urllib.parse.quote(str(exc)[:200]))
+            return
+        self._send_json({"code": 404, "msg": "not found"}, 404)
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == "/panel" or parsed.path.startswith("/panel/"):
+            try:
+                self._panel_get(parsed, qs)
+            except Exception as exc:  # noqa: BLE001
+                self._send_json({"code": 500, "msg": f"panel error: {exc}"}, 500)
+            return
         ip = self._client_ip()
         if parsed.path == "/ping":
             self._send_json({"code": 200, "msg": "pong"})

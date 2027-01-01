@@ -29,6 +29,7 @@ EP_VEHICLE_LIST = "/app/auth/getAllListByUserId"
 EP_RT_REQUEST = "/vehicleInfo/vehicle/vehicleRealTimeRequest"
 EP_RT_RESULT = "/vehicleInfo/vehicle/vehicleRealTimeResult"
 EP_GPS_REQUEST = "/vehicleInfo/gps/locationRequestService"
+EP_TRIP_LIST = "/tripReport/list"
 EP_GPS_INFO = "/control/getGpsInfo"
 EP_GPS_INFO_RESULT = "/control/getGpsInfoResult"
 EP_VERIFY_PWD = "/vehicle/vehicleswitch/verifyControlPassword"
@@ -359,6 +360,36 @@ class BydClient:
             "raw": body,
         }
         return out
+
+    def trip_list(self, vin: str, day: str = "", page_size: int = 2) -> list:
+        """行程列表（/tripReport/list）：按天分页；部分授权账号可能返回空列表。"""
+        inner = {
+            **self._inner_base(_now_ms()),
+            "vin": vin,
+            "appChannel": "99",
+            "pageSize": str(page_size),
+            "random": secrets.token_hex(8),
+            "day": day,
+            "deviceName": self.cfg.device_name or f"{self.cfg.mobile_brand}{self.cfg.mobile_model}",
+            "beginTime": "",
+            "brandUserId": str(self.session.get("user_id") or ""),
+        }
+        outer, ck = self._token_envelope(inner, vin)
+        resp = self._post(EP_TRIP_LIST, outer)
+        if str(resp.get("code")) != "0":
+            raise BydError(f"行程查询失败: code={resp.get('code')} message={resp.get('message', '')}", resp.get("code"), resp)
+        rd = resp.get("respondData")
+        if not isinstance(rd, str) or not rd:
+            return []
+        try:
+            data = json.loads(aes_decrypt_hex(rd, ck))
+        except Exception:
+            return []
+        if isinstance(data, dict):
+            data = data.get("list") or data.get("data") or data.get("tripList") or []
+        if isinstance(data, list):
+            return [x for x in data if isinstance(x, dict)]
+        return []
 
     def poll_realtime(self, vin: str, attempts: int = 8, interval: float = 1.5) -> dict:
         """触发一次实时车况查询并轮询结果。"""

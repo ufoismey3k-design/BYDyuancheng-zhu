@@ -120,6 +120,8 @@ def load_config(path: str = INI_PATH) -> tuple[BydConfig, dict]:
         "vin": g("vin"),
         "tokens": _load_tokens(os.path.join(base_dir, "tokens.json")),
         "amap_key": (os.environ.get("BYDKZ_AMAP_KEY") or s.get("amap_key") or "").strip(),
+        "admin_hash": (s.get("admin_hash") or "").strip(),
+        "panel_secret": (s.get("panel_secret") or "").strip(),
     }
     return cfg, server_opts
 
@@ -141,6 +143,48 @@ def _save_tokens(path: str, tokens: list) -> None:
         json.dump(tokens, f, ensure_ascii=False, indent=1)
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
+
+
+def admin_cli(args: list[str]) -> int:
+    """设置/重置 Web 面板管理密码（写入 bydkz.ini 的 admin_hash / panel_secret，仅服务器本机执行）。"""
+    import re as _re
+    from .panel import hash_password
+
+    pwd = args[0] if args else ""
+    if not pwd or pwd in ("-h", "--help", "help"):
+        print("用法: python3 -m bydkz.cli admin <管理密码(至少6位)>   设置/重置 Web 面板登录密码")
+        print("      python3 -m bydkz.cli admin off                   关闭面板登录（清空 admin_hash）")
+        return 0 if pwd else 1
+    path = os.path.abspath(INI_PATH)
+    if not os.path.isfile(path):
+        print(f"找不到配置文件: {path}")
+        return 1
+    text = open(path, encoding="utf-8").read()
+    if pwd == "off":
+        text = _re.sub(r"(?m)^admin_hash\s*=.*$", "admin_hash =", text)
+    else:
+        if len(pwd) < 6:
+            print("密码至少 6 位")
+            return 1
+        h = hash_password(pwd)
+        if _re.search(r"(?m)^admin_hash\s*=.*$", text):
+            text = _re.sub(r"(?m)^admin_hash\s*=.*$", "admin_hash = " + h, text)
+        elif "[server]" in text:
+            text = text.replace("[server]", "[server]\nadmin_hash = " + h, 1)
+        else:
+            text += "\n[server]\nadmin_hash = " + h + "\n"
+    if not _re.search(r"(?m)^panel_secret\s*=\s*\S+", text):
+        sec = __import__("secrets").token_hex(24)
+        if _re.search(r"(?m)^panel_secret\s*=.*$", text):
+            text = _re.sub(r"(?m)^panel_secret\s*=.*$", "panel_secret = " + sec, text)
+        elif "[server]" in text:
+            text = text.replace("[server]", "[server]\npanel_secret = " + sec, 1)
+        else:
+            text += "\n[server]\npanel_secret = " + sec + "\n"
+    open(path, "w", encoding="utf-8").write(text)
+    print("已更新面板密码，请重启服务生效: systemctl restart bydkz")
+    print("面板入口: http://127.0.0.1:8889/panel （建议经 SSH 隧道或反代访问）")
+    return 0
 
 
 def amap_cli(args: list[str]) -> int:
@@ -191,19 +235,33 @@ def token_cli(sub: str, args: list[str]) -> int:
         if not tokens:
             print("(tokens.json 为空，当前回退使用 bydkz.ini 的 sign_key)")
         for t in tokens:
-            print(f"{t.get('name','?'):16s} {'启用' if t.get('enabled', True) else '已吊销'}  {t.get('token','')}  {t.get('created','')}")
+            print(f"{t.get('name','?'):16s} {'启用' if t.get('enabled', True) else '已吊销'}  {t.get('device','') or '-':22s}  {t.get('token','')}  {t.get('created','')}")
         return 0
     if sub == "add":
         if not name:
-            print("用法: token add <名称>")
+            print("用法: token add <名称> [设备说明，如 小米15Ultra/车主的手机]")
             return 1
         if any(t.get("name") == name for t in tokens):
             print(f"已存在同名令牌 {name}，请用 token reset {name} 重置")
             return 1
         tok = _secrets.token_hex(16).upper()
-        tokens.append({"name": name, "token": tok, "enabled": True, "created": datetime.now().strftime("%Y-%m-%d %H:%M")})
+        device = " ".join(args[1:]).strip() if len(args) > 1 else ""
+        tokens.append({"name": name, "token": tok, "enabled": True, "device": device,
+                       "created": datetime.now().strftime("%Y-%m-%d %H:%M")})
         _save_tokens(path, tokens)
         print(f"已为 {name} 生成令牌（请填到该手机的 APK「API 令牌」里，不要外传）:\n{tok}")
+        return 0
+    if sub == "device":
+        if not name or len(args) < 2:
+            print("用法: token device <名称> <设备说明>")
+            return 1
+        found = [t for t in tokens if t.get("name") == name]
+        if not found:
+            print(f"没有名为 {name} 的令牌")
+            return 1
+        found[0]["device"] = " ".join(args[1:]).strip()
+        _save_tokens(path, tokens)
+        print(f"已更新 {name} 的设备说明: {found[0]['device']}")
         return 0
     if sub in ("reset", "revoke", "enable", "rm"):
         if not name:
@@ -232,7 +290,7 @@ def token_cli(sub: str, args: list[str]) -> int:
             _save_tokens(path, tokens)
             print(f"已删除 {name}")
         return 0
-    print("用法: token {list|add|reset|revoke|enable|rm} [名称]")
+    print("用法: token {list|add|reset|revoke|enable|rm|device} [名称] [设备说明]")
     return 1
 
 
@@ -257,6 +315,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if cmd == "amap":
         return amap_cli(rest)
+
+    if cmd == "admin":
+        return admin_cli(rest)
 
     cfg, sopts = load_config()
 
@@ -316,7 +377,9 @@ def main(argv: list[str] | None = None) -> int:
             gw = Gateway(cfg, vin=sopts["vin"], sign_mode=sopts["sign_mode"], sign_key=sopts["sign_key"],
                          allowed_ips=sopts.get("allowed_ips", ""), allow_raw=sopts.get("allow_raw", False),
                          arm_seconds=sopts.get("arm_seconds", 120), tokens=sopts.get("tokens", []),
-                         amap_key=sopts.get("amap_key", ""))
+                         amap_key=sopts.get("amap_key", ""), opts=sopts,
+                         base_dir=os.path.dirname(os.path.abspath(INI_PATH)) or ".",
+                         admin_hash=sopts.get("admin_hash", ""), panel_secret=sopts.get("panel_secret", ""))
             serve(gw, host=sopts["host"], port=sopts["port"])
             return 0
 
