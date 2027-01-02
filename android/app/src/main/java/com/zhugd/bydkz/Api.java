@@ -22,7 +22,10 @@ import javax.crypto.spec.SecretKeySpec;
 public class Api {
 
     private static final SecureRandom RND = new SecureRandom();
-    private static final String[] READ_ONLY = {"ssck", "ssck1", "gps"};
+    private static final String[] READ_ONLY = {"ssck", "ssck1", "gps", "inuse"};
+    /** 指令来源标记：M=手动（用户在 App/通知栏主动操作），A=自动（近场感应服务自动发起）。 */
+    public static final String MODE_MANUAL = "M";
+    public static final String MODE_AUTO = "A";
 
     public static class Resp {
         public int httpCode;
@@ -64,12 +67,19 @@ public class Api {
         return sb.toString();
     }
 
-    /** 生成带 HMAC 签名的请求 URL。 */
+    /** 生成带 HMAC 签名的请求 URL（默认手动标记 M）。 */
     public static String signedUrl(Prefs p, String id) {
+        return signedUrl(p, id, MODE_MANUAL);
+    }
+
+    /** 生成带 HMAC 签名 + 来源标记（m=M/A）的请求 URL。 */
+    public static String signedUrl(Prefs p, String id, String mode) {
         String ts = String.valueOf(System.currentTimeMillis() / 1000);
         String n = randomHex(8);
         String sign = hmacHex(p.sign(), id + "|" + ts + "|" + n);
-        return p.baseUrl() + "/byd?id=" + id + "&ts=" + ts + "&n=" + n + "&sign=" + sign;
+        String url = p.baseUrl() + "/byd?id=" + id + "&ts=" + ts + "&n=" + n + "&sign=" + sign;
+        if (mode != null && !mode.isEmpty()) url += "&m=" + mode;
+        return url;
     }
 
     public static Resp get(String url, int timeoutMs) throws Exception {
@@ -95,14 +105,24 @@ public class Api {
         return get(p.baseUrl() + "/ping", 8000);
     }
 
-    /** 执行命令：危险指令先 arm 再执行。 */
+    /** 执行手动指令（用户在界面/通知栏主动操作，m=M）：危险指令先 arm 再执行。 */
     public static Resp cmd(Prefs p, String id) throws Exception {
+        return cmd(p, id, false);
+    }
+
+    /** 执行自动指令（近场服务自动发起，m=A）。 */
+    public static Resp cmdAuto(Prefs p, String id) throws Exception {
+        return cmd(p, id, true);
+    }
+
+    public static Resp cmd(Prefs p, String id, boolean auto) throws Exception {
+        String mode = auto ? MODE_AUTO : MODE_MANUAL;
         boolean readOnly = false;
         for (String r : READ_ONLY) if (r.equals(id)) { readOnly = true; break; }
         if (!readOnly) {
-            Resp arm = get(signedUrl(p, "arm"), 8000);
+            Resp arm = get(signedUrl(p, "arm", mode), 8000);
             if (!arm.ok()) return arm;
         }
-        return get(signedUrl(p, id), 10000);
+        return get(signedUrl(p, id, mode), 10000);
     }
 }

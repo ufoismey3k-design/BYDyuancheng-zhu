@@ -9,6 +9,7 @@ import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothGatt;
 import android.bluetooth.BluetoothGattCallback;
+import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
 import android.bluetooth.le.BluetoothLeScanner;
 import android.bluetooth.le.ScanCallback;
@@ -28,9 +29,13 @@ import android.util.Log;
 
 import androidx.core.app.NotificationCompat;
 
+import org.json.JSONObject;
+
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -41,9 +46,13 @@ import java.util.concurrent.Executors;
  *   - 远处/未知：SCAN_MODE_LOW_POWER（约 10% 占空比，熄屏约 5%），只在收到车辆广播时回调
  *   - 刚看到车辆（12 秒内）：SCAN_MODE_BALANCED（约 25%），更快更新 RSSI
  *   - 接近解锁阈值（unlockTh-8 以内）：短时 SCAN_MODE_LOW_LATENCY，过阈值后立刻降回 LOW_POWER
- *   - 解锁后（驻留）：LOW_POWER 守候离开；连续低于锁定阈值 4 秒，或 20 秒没扫到 → 锁车
+ *   - 解锁后（驻留）：LOW_POWER 守候离开；GATT 已断开且连续低于锁定阈值 4 秒，或 60 秒没扫到 → 尝试锁车
  *
  * 去抖：解锁需 3 秒内 ≥2 次采样达到阈值；锁车需持续弱信号或长时间无信号，避免边界反复解闭锁。
+ * 防误锁（2027-01-02 车内误锁车修复）：
+ *   - 自动锁车（m=A）前先检查：手机仍连着车机蓝牙音频（车在运行）→ 跳过；
+ *     否则向服务端查询 inuse（车辆已上电/有速度/刚移动）→ 仍在使用则跳过，停稳熄火后才锁；
+ *   - GATT 仍连着时不做自动锁车；手动指令（m=M，界面/通知栏按钮）不受这些限制。
  * 可靠性：蓝牙开关广播、扫描失败退避重试、每 10 分钟重启扫描（防个别系统静默停扫）、指令失败重试。
  */
 public class ProximityService extends Service {
@@ -57,8 +66,10 @@ public class ProximityService extends Service {
     private static final long UNLOCK_CONFIRM_WINDOW_MS = 12000;
     /** 锁车确认：RSSI 连续 <= 锁定阈值 的持续时间。 */
     private static final long LOCK_CONFIRM_MS = 4000;
-    /** 解锁后多久完全扫不到车辆就判定离开。 */
-    private static final long LEAVE_TIMEOUT_MS = 20000;
+    /** 解锁后多久完全扫不到车辆就判定离开（GATT 仍连着时不判离开；2027-01-02 车内误锁车后由 20s 放宽到 60s）。 */
+    private static final long LEAVE_TIMEOUT_MS = 60000;
+    /** 自动锁车前被“车辆仍在使用”拦下后的重试间隔。 */
+    private static final long SKIP_RETRY_MS = 15000;
     /** 看到车辆信号后保持较高扫描频率的时长。 */
     private static final long APPROACH_HOLD_MS = 12000;
     /** 接近阈值时提前进入高频扫描的余量（dBm）。 */
@@ -150,9 +161,9 @@ public class ProximityService extends Service {
         if (intent != null && intent.getAction() != null) {
             String act = intent.getAction();
             if (ACT_UNLOCK.equals(act) && !unlockInFlight) {
-                startUnlock("快捷解锁");
+                startUnlock("快捷解锁", false);
             } else if (ACT_LOCK.equals(act) && !lockInFlight) {
-                startLock("快捷锁车");
+                startLock("快捷锁车", false);
             }
         }
         try {
@@ -332,8 +343,9 @@ public class ProximityService extends Service {
             if (hits >= 2) startUnlock(source.equals("gatt") ? "靠近解锁(gatt)" : "靠近解锁");
         }
 
-        // 远离锁车：RSSI 持续低于锁定阈值
+        // 远离锁车：RSSI 持续低于锁定阈值（GATT 仍连着说明手机还在车旁，不自动锁）
         if (state == 1 && !lockInFlight && cooldownOk && now >= nextLockTryAt
+                && gattConnectedAt == 0L
                 && weakSince > 0 && now - weakSince >= LOCK_CONFIRM_MS) {
             startLock("远离锁车");
         }
@@ -422,36 +434,65 @@ public class ProximityService extends Service {
         }
     }
 
-    private void startUnlock(String label) {
+    private void startUnlock(String label) { startUnlock(label, true); }
+
+    private void startUnlock(String label, boolean auto) {
         unlockInFlight = true;
         String cmd = prefs.unlockWithPower() ? "jssd" : "jscm";
-        sendCommand(cmd, label, true);
+        sendCommand(cmd, label, true, auto);
     }
 
-    private void startLock(String label) {
+    private void startLock(String label) { startLock(label, true); }
+
+    private void startLock(String label, boolean auto) {
         lockInFlight = true;
-        sendCommand("sdcm", label, false);
+        sendCommand("sdcm", label, false, auto);
     }
 
-    private void sendCommand(String id, String label, boolean unlockAction) {
+    private void sendCommand(String id, String label, boolean unlockAction, boolean auto) {
         exec.execute(() -> {
             boolean ok = false;
+            boolean skipped = false;
             String msg = "";
             try {
-                Api.Resp r = Api.cmd(prefs, id);
-                ok = r.ok();
-                msg = r.msg();
+                // 自动锁车前确认车辆确实已停用：车机蓝牙仍连接（车在运行）或服务端显示仍在使用 → 跳过
+                if (auto && !unlockAction) {
+                    String why = autoLockBlockedReason();
+                    if (why != null) {
+                        skipped = true;
+                        msg = why;
+                    }
+                }
+                if (!skipped) {
+                    Api.Resp r = auto ? Api.cmdAuto(prefs, id) : Api.cmd(prefs, id);
+                    ok = r.ok();
+                    msg = r.msg();
+                }
             } catch (Exception e) {
                 msg = e.getMessage() == null ? "网络失败" : e.getMessage();
             }
             final boolean fok = ok;
+            final boolean fskip = skipped;
             final String fmsg = msg;
-            handler.post(() -> onCommandDone(id, label, unlockAction, fok, fmsg));
+            handler.post(() -> onCommandDone(id, label, unlockAction, fok, fmsg, fskip));
         });
     }
 
-    private void onCommandDone(String id, String label, boolean unlockAction, boolean ok, String msg) {
+    private void onCommandDone(String id, String label, boolean unlockAction, boolean ok, String msg, boolean skipped) {
         long now = System.currentTimeMillis();
+        if (skipped) {
+            CrashLog.log(this, "svc", "跳过自动锁车(" + label + "): " + msg);
+            if (unlockAction) {
+                unlockInFlight = false;
+                nextUnlockTryAt = now + RETRY_DELAY_MS;
+            } else {
+                lockInFlight = false;
+                long delay = (msg != null && msg.startsWith("车机蓝牙")) ? SKIP_RETRY_MS : 30000L;
+                nextLockTryAt = now + delay;
+                updateNotification("已跳过自动锁车：" + msg);
+            }
+            return;
+        }
         CrashLog.log(this, "svc", label + " " + id + " -> " + (ok ? "ok" : ("fail " + msg)));
         if (ok) lastOpAt = now; // 冷却只按“成功执行”计时，失败按 12 秒节奏重试
         if (unlockAction) {
@@ -472,11 +513,73 @@ public class ProximityService extends Service {
                 nextUnlockTryAt = 0L;
                 nextLockTryAt = 0L;
             } else {
-                nextLockTryAt = now + RETRY_DELAY_MS;
+                // 服务端防误锁闸门拒绝（车辆刚还在移动）→ 拉长退避
+                nextLockTryAt = now + (msg != null && msg.contains("防误锁") ? 30000L : RETRY_DELAY_MS);
             }
         }
         updateNotification(label + "：" + (ok ? "成功" : "失败 " + msg));
         maybeAdjustScanMode(now);
+    }
+
+    /** 自动锁车前的拦截检查：返回拦截原因；null 表示可以锁。 */
+    private String autoLockBlockedReason() {
+        if (carBtConnected()) {
+            return "车机蓝牙仍连接（车仍在运行）";
+        }
+        try {
+            Api.Resp r = Api.cmdAuto(prefs, "inuse");
+            JSONObject j = r.json();
+            if (r.ok() && j != null) {
+                JSONObject d = j.optJSONObject("data");
+                if (d != null && d.optBoolean("in_use", false)) {
+                    return "车辆仍在使用(" + d.optString("reason", "") + ")";
+                }
+                return null;
+            }
+            return "车辆状态确认失败(" + r.msg() + ")";
+        } catch (Exception e) {
+            return "车辆状态确认失败(" + (e.getMessage() == null ? "网络失败" : e.getMessage()) + ")";
+        }
+    }
+
+    /** 手机是否连着车机（车载蓝牙音频 A2DP/通话 HFP）：连着说明车机还在运行，不做自动锁车。 */
+    private boolean carBtConnected() {
+        for (String n : connectedBtNames()) {
+            if (isCarName(n)) return true;
+        }
+        return false;
+    }
+
+    private List<String> connectedBtNames() {
+        List<String> out = new ArrayList<>();
+        try {
+            BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
+            BluetoothAdapter ad = bm != null ? bm.getAdapter() : null;
+            if (ad == null || !ad.isEnabled()) return out;
+            int[] profiles = {BluetoothProfile.A2DP, BluetoothProfile.HEADSET};
+            for (int prof : profiles) {
+                List<BluetoothDevice> devs = bm.getConnectedDevices(prof);
+                if (devs == null) continue;
+                for (BluetoothDevice d : devs) {
+                    String n = null;
+                    try { n = d.getName(); } catch (Throwable ignored) { }
+                    if (n != null && !n.isEmpty() && !out.contains(n)) out.add(n);
+                }
+            }
+        } catch (Throwable t) {
+            CrashLog.log(this, "svc", "bt check fail: " + t);
+        }
+        return out;
+    }
+
+    private static boolean isCarName(String name) {
+        if (name == null || name.isEmpty()) return false;
+        String u = name.toUpperCase(Locale.ROOT);
+        for (String k : new String[]{"BYD", "比亚迪", "DILINK", "宋", "唐", "汉", "秦", "海豹", "海豚", "海鸥",
+                "护卫舰", "驱逐舰", "腾势", "方程豹", "仰望"}) {
+            if (u.contains(k)) return true;
+        }
+        return false;
     }
 
     private void maybeAdjustScanMode(long now) {
@@ -490,8 +593,8 @@ public class ProximityService extends Service {
         long now = System.currentTimeMillis();
         if (prefs == null) return;
 
-        // 解锁后长时间扫不到 → 判定离开并锁车
-        if (state == 1 && !lockInFlight && lastSeenAt > 0
+        // 解锁后长时间扫不到且 GATT 已断开 → 判定离开并锁车
+        if (state == 1 && !lockInFlight && lastSeenAt > 0 && gattConnectedAt == 0L
                 && now - lastSeenAt > LEAVE_TIMEOUT_MS
                 && now - lastOpAt > prefs.cooldown() * 1000L && now >= nextLockTryAt) {
             startLock("离开锁车");

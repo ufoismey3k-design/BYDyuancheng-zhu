@@ -207,6 +207,80 @@ class Gateway:
         """轨迹记录器专用：查一次定位并入库（不触发外部唤醒）。"""
         return self.cmd_gps(source="track")
 
+    # 防误锁闸门：车辆刚检测到移动时拒绝锁车（2027-01-02 行驶中近场误锁车事件）
+    # mode：M=手动指令（用户明确操作，放行）；A=自动指令（APK 近场服务）；空=旧版 APK（按 25 秒兼容）
+    LOCK_GUARD_SEC = 25        # 旧版/未标记锁车请求：最近 25 秒内还有位移 → 拒绝
+    AUTO_LOCK_GUARD_SEC = 60   # 自动锁车（m=A）：最近 60 秒内还有位移 → 拒绝
+
+    def lock_guard(self, mode: str = "") -> None:
+        m = str(mode or "").strip().upper()
+        if m == "M":
+            return
+        tr = self.tracker
+        if tr is None or not getattr(tr, "enabled", False):
+            return
+        try:
+            last_move = float(getattr(tr, "last_move_ts", 0) or 0)
+        except Exception:  # noqa: BLE001
+            return
+        if last_move <= 0:
+            return
+        age = time.time() - last_move
+        limit = self.AUTO_LOCK_GUARD_SEC if m == "A" else self.LOCK_GUARD_SEC
+        if age < limit:
+            raise BydError(
+                f"车辆刚还在移动（{int(age)} 秒前检测到位移），已拒绝锁车以防误锁；"
+                f"停稳约 {int(limit)} 秒后可再锁",
+                "VEHICLE_MOVING")
+
+    def cmd_inuse(self) -> dict:
+        """车辆是否仍在使用（APK 自动锁车前确认）：先看本地轨迹是否在移动，否则查一次车况看是否已上电/有速度。"""
+        tr = self.tracker
+        now = time.time()
+        age = None
+        if tr is not None and getattr(tr, "enabled", False):
+            try:
+                lm = float(getattr(tr, "last_move_ts", 0) or 0)
+                if lm > 0:
+                    age = now - lm
+            except Exception:  # noqa: BLE001
+                age = None
+            if age is not None and age < 90:
+                return {"in_use": True, "reason": "moving", "age": int(age)}
+        with self.api_lock:
+            vin = self.ensure_vin()
+            self.ensure_login()
+            st = self._with_relogin(lambda: self.client.poll_realtime(vin, attempts=4, interval=1.0))
+        vs = st.get("vehicleState") if isinstance(st, dict) else None
+        pg = st.get("powerGear") if isinstance(st, dict) else None
+        sp = st.get("speed") if isinstance(st, dict) else None
+        try:
+            vs_i = int(vs) if vs is not None else None
+        except (TypeError, ValueError):
+            vs_i = None
+        try:
+            pg_i = int(pg) if pg is not None else None
+        except (TypeError, ValueError):
+            pg_i = None
+        try:
+            sp_f = float(sp) if sp is not None else None
+        except (TypeError, ValueError):
+            sp_f = None
+        # powerGear：1=已熄火 2=启动中 3=已上电；优先用它判断是否上电（vehicleState 在部分场景会误报）
+        if pg_i is not None:
+            powered = pg_i in (2, 3)
+        else:
+            powered = (vs_i == 2)
+        speeding = (sp_f is not None and sp_f >= 5)
+        return {
+            "in_use": bool(powered or speeding),
+            "reason": "powered" if powered else ("speed" if speeding else "off"),
+            "vehicleState": vs_i,
+            "powerGear": pg_i,
+            "speed": sp_f,
+            "age": int(age) if age is not None else None,
+        }
+
     def cmd_trips(self, day: str = "") -> dict:
         vin = self.ensure_vin()
         self.ensure_login()
@@ -226,24 +300,31 @@ class Gateway:
         return self._with_relogin(lambda: self.client.remote_control(
             vin, command, params, attempts=attempts, interval=interval))
 
-    def run(self, cmd: str) -> dict:
+    def run(self, cmd: str, mode: str = "") -> dict:
         cmd = cmd.lower()
         self.wake_track()
         if cmd == "car":
             return self.vehicle_meta()
         if cmd in ("ssck", "ssck1"):
             return self.cmd_status()
+        if cmd == "inuse":
+            return self.cmd_inuse()
         if cmd == "sdcm":
+            self.lock_guard(mode)
             return self.cmd_control(api.CMD_LOCK)
         if cmd == "jscm":
             return self.cmd_control(api.CMD_UNLOCK)
         if cmd == "znpd":
             st = self.cmd_status()
             locked = _is_locked(st)
+            if locked:
+                self.lock_guard(mode)
             return self.cmd_control(api.CMD_UNLOCK if locked else api.CMD_LOCK)
         if cmd == "znpds":
             st = self.cmd_status()
             locked = _is_locked(st)
+            if locked:
+                self.lock_guard(mode)
             return self.cmd_control(api.CMD_UNLOCK if locked else api.CMD_LOCK)
         if cmd == "jssd":
             return self.cmd_control(api.CMD_UNLOCK)
@@ -786,7 +867,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(page)
                 return
-            data = self.gateway.run(cmd)
+            mode = (qs.get("m") or [""])[0].strip().upper()
+            if not mode and (qs.get("auto") or [""])[0].strip() == "1":
+                mode = "A"
+            data = self.gateway.run(cmd, mode=mode)
             self._send_json({"code": 200, "msg": "ok", "id": cmd, "data": data})
         except BydError as exc:
             self._send_json({"code": 500, "msg": str(exc), "id": cmd, "err_code": exc.code})

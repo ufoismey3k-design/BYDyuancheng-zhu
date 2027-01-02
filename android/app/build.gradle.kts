@@ -10,17 +10,26 @@ android {
         applicationId = "com.zhugd.bydkz"
         minSdk = 26
         targetSdk = 34
-        versionCode = 22
-        versionName = "1.0.20"
-        // 令牌由用户在 App 设置页填写；如需内置可在本地 gradle.properties 加 bydkz.token（不要提交）
-        buildConfigField("String", "API_TOKEN", "\"\"")
+        versionCode = 23
+        versionName = "1.0.21"
+        val apiToken = (project.findProperty("bydkz.token") as String?) ?: ""
+        buildConfigField("String", "API_TOKEN", "\"$apiToken\"")
     }
 
+    signingConfigs {
+        create("release") {
+            storeFile = rootProject.file("keystore/bydsign.jks")
+            storePassword = "bydsign2026"
+            keyAlias = "bydsign"
+            keyPassword = "bydsign2026"
+        }
+    }
 
     buildTypes {
         release {
             isMinifyEnabled = false
             isShrinkResources = false
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 
