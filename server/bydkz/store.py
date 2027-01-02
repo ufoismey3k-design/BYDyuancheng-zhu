@@ -254,8 +254,14 @@ def haversine_m(lat1, lon1, lat2, lon2) -> float:
         return 0.0
 
 
-def derive_trips(points: list[dict], gap_sec: int = 1800, min_km: float = 0.2) -> list[dict]:
-    """把按时间升序的定位点切分成行程：相邻点间隔 > gap_sec 视为停车并断开；累计里程 >= min_km 才算一次行程。"""
+def derive_trips(points: list[dict], gap_sec: int = 600, min_km: float = 0.2, max_kmh: float = 200.0) -> list[dict]:
+    """把按时间升序的定位点切分成行程。
+
+    断开条件（避免“直线穿越”的假轨迹/虚增里程）：
+      - 相邻点时间间隔 > gap_sec（默认 10 分钟，停车或采集中断）；
+      - 或按时间推算的隐含速度 > max_kmh（默认 200 km/h，说明中间丢了点，不连直线）。
+    累计里程 >= min_km 才算一次行程。
+    """
     trips: list[dict] = []
     cur: list[dict] = []
     prev = None
@@ -291,8 +297,14 @@ def derive_trips(points: list[dict], gap_sec: int = 1800, min_km: float = 0.2) -
         if lat_f == 0 and lon_f == 0:
             continue
         item = {"ts": int(p.get("ts") or 0), "lat": lat_f, "lon": lon_f}
-        if prev is not None and item["ts"] - prev["ts"] > gap_sec:
-            flush()
+        if prev is not None:
+            dt = item["ts"] - prev["ts"]
+            if dt > gap_sec:
+                flush()
+            elif dt > 0:
+                d_m = haversine_m(prev["lat"], prev["lon"], lat_f, lon_f)
+                if d_m / dt * 3.6 > max_kmh:
+                    flush()
         cur.append(item)
         prev = item
     flush()
@@ -406,16 +418,22 @@ def export_bytes(base_dir: str, fmt: str = "json") -> tuple[bytes, str, str]:
                  + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + '</time></metadata>']
         segs: list[list[dict]] = []
         cur: list[dict] = []
-        prev_ts = None
+        prev_pt = None
         for p in pos:
             if p.get("lat") is None or p.get("lon") is None:
                 continue
             ts = int(p.get("ts") or 0)
-            if prev_ts is not None and ts - prev_ts > 1800:
-                segs.append(cur)
-                cur = []
+            if prev_pt is not None:
+                dt = ts - int(prev_pt.get("ts") or 0)
+                cut = dt > 600
+                if not cut and dt > 0:
+                    d_m = haversine_m(prev_pt["lat"], prev_pt["lon"], p["lat"], p["lon"])
+                    cut = (d_m / dt * 3.6 > 200.0)
+                if cut:
+                    segs.append(cur)
+                    cur = []
             cur.append(p)
-            prev_ts = ts
+            prev_pt = p
         if cur:
             segs.append(cur)
         for i, seg in enumerate(segs):

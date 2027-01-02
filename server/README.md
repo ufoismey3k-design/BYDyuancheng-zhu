@@ -108,7 +108,7 @@ GET http://<host>:8889/byd?id=<命令>&ts=<秒>&n=<随机串>&sign=<签名>
 
 - `track.db`（SQLite，0600，位于 bydkz 目录）：`positions` 记录定位点（同一位置 1 小时内不重复写，保留 365 天）；`trips` 记录 `/tripReport/list` 云端行程报表（保留 730 天，当前授权账号返回空，仅作兼容保留）；`kv` 存轨迹记录器计数；
 - **后台轨迹记录器**（`tracker.py`，默认开启）：行驶中每 `track_moving`（默认 30s）查一次定位；停车后降频到 `track_parked`（默认 300s）；距最后一次移动超过 `track_park_after`（默认 1800s）进入休眠、不再请求；打开轨迹页/刷新定位/车况/控车会唤醒，`track_wake_window`（默认 600s）内按停车频率探测，发现位移恢复行驶采样；每日请求上限 `track_daily_max`（默认 800）；
-- 行程由本地定位点自动切分：相邻点间隔 > 30 分钟断开，累计里程 ≥ 0.2 km 计为一次行程；`python3 -m bydkz.cli track [天数]` 可查看；
+- 行程由本地定位点自动切分：相邻点间隔 > 10 分钟、或隐含速度 > 200 km/h（丢点）就断开，里程不计跳跃段，地图折线与 GPX 导出分段绘制（不连“直线穿越”）；累计里程 ≥ 0.2 km 计为一次行程；`python3 -m bydkz.cli track [天数]` 可查看；轮询失败会缩短重试间隔并在 journalctl 输出 `[track]` 日志；
 - `gps1` 轨迹页与面板「位置/轨迹」显示最近行程轨迹地图（高德静态图 `paths` 折线 / 免 key 瓦片 + SVG 折线）、今日统计与最近行程；
 - **保留策略**：超过 `track_keep_days`（默认 365 天）的数据不自动删除，面板「位置/轨迹」提示“保留一年 / 导出 GPX·JSON·CSV / 丢弃”，命令行 `cli track expire|keep|export|drop`；导出的 GPX 可导入高德/两步路等；
 - **远程查看**：`cli web gps1` 打印 120 秒有效的签名轨迹页链接，`cli web panel` 打印面板地址与 SSH 隧道命令；

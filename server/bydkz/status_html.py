@@ -410,17 +410,22 @@ def _osm_track_html(osm: dict, link: str, tip: str) -> str:
         cells.append(f'<img src="data:image/png;base64,{t["b64"]}" '
                      f'style="grid-column:{int(t.get("dx", 0)) + 1};grid-row:{int(t.get("dy", 0)) + 1}" alt="" />')
     pct = osm.get("points_pct") or []
+    segs = osm.get("segments_pct") or ([pct] if pct else [])
     svg = ""
     if pct:
-        pts = " ".join(f"{x:.2f},{y:.2f}" for x, y in pct)
+        parts = []
+        for seg in segs:
+            if not seg or len(seg) < 2:
+                continue
+            pts = " ".join(f"{x:.2f},{y:.2f}" for x, y in seg)
+            parts.append(f'<polyline points="{pts}" fill="none" stroke="#6A4DF0" stroke-width="2.6" stroke-linejoin="round" '
+                         'stroke-linecap="round" vector-effect="non-scaling-stroke" />')
         sx, sy = pct[0]
         ex, ey = pct[-1]
+        parts.append(f'<circle cx="{sx:.2f}" cy="{sy:.2f}" r="2.6" fill="#2BB673" stroke="#fff" stroke-width="0.8" />')
+        parts.append(f'<circle cx="{ex:.2f}" cy="{ey:.2f}" r="2.6" fill="#E14D4D" stroke="#fff" stroke-width="0.8" />')
         svg = ('<svg class="tracksvg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">'
-               f'<polyline points="{pts}" fill="none" stroke="#6A4DF0" stroke-width="2.6" stroke-linejoin="round" '
-               'stroke-linecap="round" vector-effect="non-scaling-stroke" />'
-               f'<circle cx="{sx:.2f}" cy="{sy:.2f}" r="2.6" fill="#2BB673" stroke="#fff" stroke-width="0.8" />'
-               f'<circle cx="{ex:.2f}" cy="{ey:.2f}" r="2.6" fill="#E14D4D" stroke="#fff" stroke-width="0.8" />'
-               '</svg>')
+               + "".join(parts) + '</svg>')
     grid = (f'<div class="tilegrid" style="grid-template-columns:repeat({span},1fr);grid-template-rows:repeat({span},1fr)">'
             + "".join(cells) + '</div>')
     if link:

@@ -64,6 +64,7 @@ class TrackRecorder(threading.Thread):
         self.last_poll_ts = 0.0        # 最后一次拿到定位（含外部请求）的时刻
         self.awake_until = 0.0         # 唤醒窗口截止时刻
         self.last_error = ""
+        self._fail_streak = 0
         self.polls_today = 0
         self._day = time.strftime("%Y-%m-%d")
         try:
@@ -156,10 +157,14 @@ class TrackRecorder(threading.Thread):
         if self.state == "sleep" and now >= self.awake_until:
             return 60
         polled = False
+        ok = True
         if now - self.last_poll_ts >= 5:
-            self._poll_once(now)
+            ok = self._poll_once(now)
             polled = True
         iv = self._next_interval(time.time())
+        if polled and not ok and self.state != "sleep":
+            # 轮询失败（如比亚迪返回 224 网络繁忙）：缩短重试间隔，避免行驶中丢一大段轨迹
+            iv = min(iv, 30.0 if self._fail_streak <= 5 else 120.0)
         if polled:
             try:
                 fx = f"{self.last_fix[0]:.5f},{self.last_fix[1]:.5f}" if self.last_fix else "--"
@@ -179,12 +184,16 @@ class TrackRecorder(threading.Thread):
             if ok:
                 self.polls_today += 1
                 self.last_error = ""
+                self._fail_streak = 0
                 try:
                     store.kv_set(self.gw.base_dir, "track_day", self._day)
                     store.kv_set(self.gw.base_dir, "track_count", str(self.polls_today))
                 except Exception:  # noqa: BLE001
                     pass
+            else:
+                self._fail_streak += 1
         except Exception as exc:  # noqa: BLE001
+            self._fail_streak += 1
             self.last_error = f"{type(exc).__name__}: {exc}"
         self.last_poll_ts = time.time()
         return ok
@@ -223,9 +232,9 @@ def build_track_view(gw, data: dict | None = None, days: int = 7, now: float | N
         "today_points": int(sum(t["point_count"] for t in today)),
     }
 
-    points: list[tuple[float, float]] = []
+    points: list[tuple] = []
     if latest:
-        points = [(p[0], p[1]) for p in latest["points"]]
+        points = [(p[0], p[1], p[2]) for p in latest["points"]]
     elif data and data.get("latitude") is not None and data.get("longitude") is not None:
         try:
             lat, lon = float(data["latitude"]), float(data["longitude"])

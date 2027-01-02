@@ -187,21 +187,55 @@ def _downsample(pts: list, max_n: int = 120) -> list:
     return [pts[i] for i in idx]
 
 
-def osm_track_tiles(points, span: int = 3, max_zoom: int = 17) -> dict:
-    """把轨迹点铺到 span×span 张免 key 瓦片上（自动选缩放级别），并给出各点在画布中的百分比坐标。
-
-    返回 {"ok","zoom","span","tiles":[{"dx","dy"(0 起),"b64"}],"points_pct":[(x%,y%),...]}；
-    points_pct 可直接按 0-100 的 viewBox 叠加 SVG 折线。
-    """
+def _parse_track_points(points) -> list[tuple]:
+    """统一解析轨迹点：支持 (lat, lon) 或 (lat, lon, ts)，返回 [(lat, lon, ts|None)]。"""
     pts = []
     for p in points or []:
         try:
             lat_f, lon_f = float(p[0]), float(p[1])
+            ts = int(p[2]) if len(p) > 2 and p[2] is not None else None
         except (TypeError, ValueError, IndexError):
             continue
         if lat_f == 0 and lon_f == 0:
             continue
-        pts.append((max(-85.0, min(85.0, lat_f)), lon_f))
+        pts.append((max(-85.0, min(85.0, lat_f)), lon_f, ts))
+    return pts
+
+
+def _split_segments(pts: list[tuple], gap_sec: int = 600, max_kmh: float = 200.0) -> list[list[tuple]]:
+    """按“时间间隔过大或隐含速度不合理”把轨迹点断开成多段，避免丢点后把两点连成直线穿越。"""
+    segs: list[list[tuple]] = []
+    cur: list[tuple] = []
+    prev = None
+    for p in pts:
+        if prev is not None and p[2] is not None and prev[2] is not None:
+            dt = p[2] - prev[2]
+            cut = dt > gap_sec
+            if not cut and dt > 0:
+                # 球面距离（米）→ 隐含速度 km/h
+                lat1, lon1 = math.radians(prev[0]), math.radians(prev[1])
+                lat2, lon2 = math.radians(p[0]), math.radians(p[1])
+                a = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
+                d_m = 2 * 6371000.0 * math.asin(min(1.0, math.sqrt(a)))
+                cut = (d_m / dt * 3.6 > max_kmh)
+            if cut:
+                segs.append(cur)
+                cur = []
+        cur.append(p)
+        prev = p
+    if cur:
+        segs.append(cur)
+    return segs
+
+
+def osm_track_tiles(points, span: int = 3, max_zoom: int = 17, gap_sec: int = 600, max_kmh: float = 200.0) -> dict:
+    """把轨迹点铺到 span×span 张免 key 瓦片上（自动选缩放级别），并给出各点在画布中的百分比坐标。
+
+    返回 {"ok","zoom","span","tiles":[{"dx","dy"(0 起),"b64"}],"points_pct":[(x%,y%),...],
+          "segments_pct":[[(x%,y%),...], ...]}；
+    丢点导致的时间/速度断层会断成多段（segments_pct），渲染时每段单独画折线、不连直线。
+    """
+    pts = _parse_track_points(points)
     if not pts:
         return {"ok": False}
     span = max(2, min(6, int(span)))
@@ -209,6 +243,7 @@ def osm_track_tiles(points, span: int = 3, max_zoom: int = 17) -> dict:
         base = osm_fallback_tiles(pts[0][0], pts[0][1], zoom=16, radius=(span - 1) // 2)
         if base.get("ok"):
             base["points_pct"] = [(base.get("left_pct", 50.0), base.get("top_pct", 50.0))]
+            base["segments_pct"] = [base["points_pct"]]
         return base
     lats = [p[0] for p in pts]
     lons = [p[1] for p in pts]
@@ -243,33 +278,39 @@ def osm_track_tiles(points, span: int = 3, max_zoom: int = 17) -> dict:
         tiles.append({"dx": dx, "dy": dy, "b64": b64})
     if not ok_any:
         return {"ok": False}
-    pct = []
-    for lat_f, lon_f in pts:
+    pct_all = []
+    for lat_f, lon_f, _ts in pts:
         xf, yf = _lonlat_to_tile(lat_f, lon_f, z)
-        pct.append((round((xf - tx0) / span * 100.0, 2), round((yf - ty0) / span * 100.0, 2)))
-    return {"ok": True, "zoom": z, "span": span, "tiles": tiles, "points_pct": pct}
+        pct_all.append((round((xf - tx0) / span * 100.0, 2), round((yf - ty0) / span * 100.0, 2)))
+    segs_pct = []
+    for seg in _split_segments(pts, gap_sec=gap_sec, max_kmh=max_kmh):
+        segs_pct.append([(round((_lonlat_to_tile(lat_f, lon_f, z)[0] - tx0) / span * 100.0, 2),
+                          round((_lonlat_to_tile(lat_f, lon_f, z)[1] - ty0) / span * 100.0, 2))
+                         for lat_f, lon_f, _ts in seg])
+    return {"ok": True, "zoom": z, "span": span, "tiles": tiles,
+            "points_pct": pct_all, "segments_pct": segs_pct}
 
 
-def amap_static_track_png(points, key: str, size: str = "750*420", timeout: float = 8.0) -> bytes:
+def amap_static_track_png(points, key: str, size: str = "750*420", timeout: float = 8.0,
+                          gap_sec: int = 600, max_kmh: float = 200.0) -> bytes:
     """高德静态地图轨迹：paths 折线 + 起终点标记；省略 location/zoom 由高德按轨迹范围自动适配。
 
-    paths 样式为位置参数：weight,color,transparency,fillcolor,fillTransparency（见高德静态地图文档）。
+    paths 样式为位置参数：weight,color,transparency,fillcolor,fillTransparency（见高德静态地图文档）；
+    丢点造成的时间/速度断层会拆成多条 paths（最多 4 条），不连直线。
     """
     if not key:
         return b""
-    pts = []
-    for p in points or []:
-        try:
-            lat_f, lon_f = float(p[0]), float(p[1])
-        except (TypeError, ValueError, IndexError):
-            continue
-        if lat_f == 0 and lon_f == 0:
-            continue
-        pts.append((lat_f, lon_f))
+    pts = _parse_track_points(points)
     if len(pts) < 2:
         return b""
-    pts = _downsample(pts, 100)
-    path = "5,0x6A4DF0,1,,:" + ";".join(f"{lon:.6f},{lat:.6f}" for lat, lon in pts)
+    segs = [s for s in _split_segments(pts, gap_sec=gap_sec, max_kmh=max_kmh) if len(s) >= 2]
+    if not segs:
+        return b""
+    paths = []
+    for seg in segs[:4]:
+        seg = _downsample(seg, 100)
+        paths.append("5,0x6A4DF0,1,,:" + ";".join(f"{lon:.6f},{lat:.6f}" for lat, lon, _ts in seg))
+    path = "|".join(paths)
     markers = (f"mid,0x2BB673,A:{pts[0][1]:.6f},{pts[0][0]:.6f}|"
                f"mid,0xE14D4D,B:{pts[-1][1]:.6f},{pts[-1][0]:.6f}")
     q = urllib.parse.urlencode({"size": size, "scale": 1, "paths": path, "markers": markers, "key": key})
