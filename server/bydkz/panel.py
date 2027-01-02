@@ -389,7 +389,23 @@ def page_track(ctx: dict, csrf: str, msg: str = "", err: str = "") -> str:
   <div class="muted" style="margin-top:6px">行驶中每 {int(tst.get('moving_interval') or 30)}s 记录一次；停车后降到每 {int(tst.get('parked_interval') or 300)}s；停稳 {int(tst.get('park_after') or 1800)}s 后休眠不再请求，打开轨迹页/车况/控车会唤醒。</div>
 </div>"""
 
-    body = f"""{f'<div class="msg">{_e(msg)}</div>' if msg else ''}{f'<div class="err">{_e(err)}</div>' if err else ''}
+    exp = _safe(lambda: store.expire_stats(base_dir, int(ctx["opts"].get("track_keep_days") or 365)), {}) or {}
+    exp_card = ""
+    if int(exp.get("positions") or 0) or int(exp.get("trips") or 0):
+        exp_card = f"""
+<div class="card" style="margin-bottom:12px;border:1px solid #f3d38a;background:#fffaf0">
+  <h3>⏳ 超过 {int(exp.get('keep_days') or 365)} 天的轨迹数据待处理</h3>
+  <div class="muted">{int(exp.get('positions') or 0)} 个定位点、{int(exp.get('trips') or 0)} 条行程（最早 {_ts(exp.get('positions_first_ts') or 0, '%Y-%m-%d')}）。超过保留期的数据不会自动删除，请选择：</div>
+  <div style="display:flex;gap:10px;margin-top:10px;flex-wrap:wrap">
+    <form method="post" action="/panel/action"><input type="hidden" name="csrf" value="{_e(csrf)}"><input type="hidden" name="cmd" value="retain_keep"><button class="primary">保留一年</button></form>
+    <a class="btn" href="/panel/export?fmt=gpx">导出 GPX</a>
+    <a class="btn" href="/panel/export?fmt=json">导出 JSON</a>
+    <a class="btn" href="/panel/export?fmt=csv">导出 CSV</a>
+    <form method="post" action="/panel/action"><input type="hidden" name="csrf" value="{_e(csrf)}"><input type="hidden" name="cmd" value="retain_drop"><button>丢弃</button></form>
+  </div>
+</div>"""
+
+    body = f"""{f'<div class="msg">{_e(msg)}</div>' if msg else ''}{f'<div class="err">{_e(err)}</div>' if err else ''}{exp_card}
 <div class="hero"><h1>车辆位置</h1><p>{_e(address or ('已定位' if has_fix else '暂无定位'))} · 更新 {_ts(gps.get('gpsTimeStamp') or 0, '%m-%d %H:%M:%S')}</p></div>
 <div class="grid2">
   <div class="card"><h3>免 key 简易地图</h3>{left}</div>

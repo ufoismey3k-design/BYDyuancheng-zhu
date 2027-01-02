@@ -97,6 +97,10 @@ track_parked = 300
 track_park_after = 1800
 track_wake_window = 600
 track_daily_max = 800
+# 轨迹保留天数（默认 365）：超过后不自动删除，等用户选择 保留/导出/丢弃
+track_keep_days = 365
+# 对外访问地址（可选，cli web 打印远程轨迹页链接用，如 http://你的IP:8889）
+public_url =
 # Web 面板默认关闭（安全）：等域名 HTTPS 反代就绪后，执行
 #   python3 -m bydkz.cli admin <密码> && python3 -m bydkz.cli panel on && systemctl restart bydkz
 panel_enabled = 0

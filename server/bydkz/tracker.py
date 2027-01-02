@@ -155,9 +155,21 @@ class TrackRecorder(threading.Thread):
             return 1800
         if self.state == "sleep" and now >= self.awake_until:
             return 60
+        polled = False
         if now - self.last_poll_ts >= 5:
             self._poll_once(now)
-        return self._next_interval(time.time())
+            polled = True
+        iv = self._next_interval(time.time())
+        if polled:
+            try:
+                fx = f"{self.last_fix[0]:.5f},{self.last_fix[1]:.5f}" if self.last_fix else "--"
+                age = int(time.time() - self.last_move_ts) if self.last_move_ts else -1
+                err = f" err={self.last_error}" if self.last_error else ""
+                print(f"[track] {time.strftime('%H:%M:%S')} {self.state} next={int(iv)}s fix={fx} "
+                      f"moveAge={age}s polls={self.polls_today}{err}", flush=True)
+            except Exception:  # noqa: BLE001
+                pass
+        return iv
 
     def _poll_once(self, now: float) -> bool:
         ok = False

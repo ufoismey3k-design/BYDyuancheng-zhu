@@ -110,6 +110,8 @@ GET http://<host>:8889/byd?id=<命令>&ts=<秒>&n=<随机串>&sign=<签名>
 - **后台轨迹记录器**（`tracker.py`，默认开启）：行驶中每 `track_moving`（默认 30s）查一次定位；停车后降频到 `track_parked`（默认 300s）；距最后一次移动超过 `track_park_after`（默认 1800s）进入休眠、不再请求；打开轨迹页/刷新定位/车况/控车会唤醒，`track_wake_window`（默认 600s）内按停车频率探测，发现位移恢复行驶采样；每日请求上限 `track_daily_max`（默认 800）；
 - 行程由本地定位点自动切分：相邻点间隔 > 30 分钟断开，累计里程 ≥ 0.2 km 计为一次行程；`python3 -m bydkz.cli track [天数]` 可查看；
 - `gps1` 轨迹页与面板「位置/轨迹」显示最近行程轨迹地图（高德静态图 `paths` 折线 / 免 key 瓦片 + SVG 折线）、今日统计与最近行程；
+- **保留策略**：超过 `track_keep_days`（默认 365 天）的数据不自动删除，面板「位置/轨迹」提示“保留一年 / 导出 GPX·JSON·CSV / 丢弃”，命令行 `cli track expire|keep|export|drop`；导出的 GPX 可导入高德/两步路等；
+- **远程查看**：`cli web gps1` 打印 120 秒有效的签名轨迹页链接，`cli web panel` 打印面板地址与 SSH 隧道命令；
 - 数据只存在自己的服务器，不上传任何第三方；面板里展示的令牌与 key 均脱敏。
 
 ## 防误锁闸门与指令来源标记

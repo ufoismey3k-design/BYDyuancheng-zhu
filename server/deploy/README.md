@@ -63,7 +63,9 @@ deploy/
 
 - 打开 App「轨迹」页 / 刷新定位 / 查车况 / 控车 / 近场蓝牙解锁都会唤醒休眠中的记录器；
 - `python3 -m bydkz.cli track` 查看本地行程，`cli gps` 查一次定位；
-- 高德静态图 `paths` 折线用于轨迹地图；未配置 key 时用免 key 瓦片 + SVG 折线兜底。
+- 高德静态图 `paths` 折线用于轨迹地图；未配置 key 时用免 key 瓦片 + SVG 折线兜底；
+- **保留策略**：超过 `track_keep_days`（默认 365 天）的数据不自动删除，面板「位置/轨迹」会提示“保留一年 / 导出 GPX·JSON·CSV / 丢弃”，命令行对应 `cli track expire|keep|export|drop`；导出文件可直接导入高德、两步路等；
+- **远程查看**：`python3 -m bydkz.cli web gps1` 打印 120 秒有效的签名轨迹页链接（手机浏览器直接打开）；`cli web panel` 打印面板地址/SSH 隧道命令；`[server] public_url` 配对外地址（如 `http://IP:8889`）。
 
 ## 自测
 

@@ -2,12 +2,15 @@
 
 隐私设计：
   - 数据库文件与 bydkz.ini 同目录（默认 0600，仅 root 可读），不向任何第三方上传；
-  - 位置只在“查询定位”时顺带记录（不做后台轮询，避免唤醒车辆耗电）；
-  - 自动清理过期数据（位置默认保留 365 天，行程 730 天）。
+  - 位置在行驶中由轨迹记录器自动写入（tracker.py），不向第三方上传；
+  - 保留策略：超过保留期（位置默认 365 天）的数据不会自动删除，而是进入“待处理”状态，
+    由用户自行选择：保留（延长一年）/ 导出（GPX/JSON/CSV）/ 丢弃（删除）。
 """
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import math
 import os
@@ -71,6 +74,11 @@ def init(base_dir: str) -> None:
                 );
                 """
             )
+            # 迁移：旧库补 keep_until 列（用户选择“保留”后延长的截止时间，0=未延长）
+            for tbl in ("positions", "trips"):
+                cols = {r[1] for r in con.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                if "keep_until" not in cols:
+                    con.execute(f"ALTER TABLE {tbl} ADD COLUMN keep_until INTEGER DEFAULT 0")
             con.commit()
         finally:
             con.close()
@@ -97,7 +105,7 @@ def record_position(base_dir: str, vin: str, lat, lon, gps_ts=None, source: str 
                 return False
             con.execute("INSERT INTO positions(vin, ts, lat, lon, gps_ts, source) VALUES(?,?,?,?,?,?)",
                         (vin, now, lat_f, lon_f, gts, source))
-            con.execute("DELETE FROM positions WHERE ts < ?", (now - 365 * 86400,))
+            # 过期数据不自动删除：留给用户选择保留/导出/丢弃（见 expire_stats/keep_expired/drop_expired）
             con.commit()
             return True
         finally:
@@ -152,7 +160,7 @@ def save_trips(base_dir: str, vin: str, trips: list[dict]) -> int:
                     ),
                 )
                 added += 1
-            con.execute("DELETE FROM trips WHERE fetched_at < ?", (now - 730 * 86400,))
+            # 过期行程同样不自动删除，交给用户选择（expire_stats/keep_expired/drop_expired）
             con.commit()
         finally:
             con.close()
@@ -289,6 +297,153 @@ def derive_trips(points: list[dict], gap_sec: int = 1800, min_km: float = 0.2) -
         prev = item
     flush()
     return trips
+
+
+# ---------------------------------------------------------------- 保留策略（满一年后由用户选择：保留 / 导出 / 丢弃）
+
+KEEP_DAYS_POS = 365
+KEEP_DAYS_TRIPS = 730
+
+
+def expire_stats(base_dir: str, keep_days: int = KEEP_DAYS_POS, trip_days: int = KEEP_DAYS_TRIPS) -> dict:
+    """统计超过保留期、等待用户处理的数据（已选择保留且未到期的不计）。"""
+    now = int(time.time())
+    p_cut = now - int(keep_days) * 86400
+    t_cut = now - int(trip_days) * 86400
+    with _LOCK:
+        con = _conn(base_dir)
+        try:
+            p = con.execute(
+                "SELECT COUNT(*) AS c, MIN(ts) AS first, MAX(ts) AS last FROM positions WHERE ts < ? AND COALESCE(keep_until,0) < ?",
+                (p_cut, now)).fetchone()
+            t = con.execute(
+                "SELECT COUNT(*) AS c, MIN(fetched_at) AS first, MAX(fetched_at) AS last FROM trips WHERE fetched_at < ? AND COALESCE(keep_until,0) < ?",
+                (t_cut, now)).fetchone()
+            total = con.execute("SELECT COUNT(*) AS c FROM positions").fetchone()
+            return {
+                "positions": int(p["c"] or 0),
+                "positions_first_ts": int(p["first"] or 0),
+                "positions_last_ts": int(p["last"] or 0),
+                "trips": int(t["c"] or 0),
+                "total_positions": int(total["c"] or 0),
+                "keep_days": int(keep_days),
+                "trip_days": int(trip_days),
+                "now": now,
+            }
+        except sqlite3.Error:
+            return {"positions": 0, "positions_first_ts": 0, "positions_last_ts": 0, "trips": 0,
+                    "total_positions": 0, "keep_days": int(keep_days), "trip_days": int(trip_days), "now": now}
+        finally:
+            con.close()
+
+
+def keep_expired(base_dir: str, extend_days: int = 365, keep_days: int = KEEP_DAYS_POS, trip_days: int = KEEP_DAYS_TRIPS) -> dict:
+    """用户选择“保留”：把当前已过期的数据延长 extend_days 天（到期后会再次询问）。"""
+    now = int(time.time())
+    until = now + int(extend_days) * 86400
+    p_cut = now - int(keep_days) * 86400
+    t_cut = now - int(trip_days) * 86400
+    with _LOCK:
+        con = _conn(base_dir)
+        try:
+            c1 = con.execute("UPDATE positions SET keep_until=? WHERE ts < ? AND COALESCE(keep_until,0) < ?", (until, p_cut, now)).rowcount
+            c2 = con.execute("UPDATE trips SET keep_until=? WHERE fetched_at < ? AND COALESCE(keep_until,0) < ?", (until, t_cut, now)).rowcount
+            con.commit()
+            return {"kept_positions": int(c1 or 0), "kept_trips": int(c2 or 0), "keep_until": until}
+        except sqlite3.Error:
+            return {"kept_positions": 0, "kept_trips": 0, "keep_until": until}
+        finally:
+            con.close()
+
+
+def drop_expired(base_dir: str, keep_days: int = KEEP_DAYS_POS, trip_days: int = KEEP_DAYS_TRIPS) -> dict:
+    """用户选择“丢弃”：删除当前已过期的数据（已选择保留且未到期的不删）。"""
+    now = int(time.time())
+    p_cut = now - int(keep_days) * 86400
+    t_cut = now - int(trip_days) * 86400
+    with _LOCK:
+        con = _conn(base_dir)
+        try:
+            c1 = con.execute("DELETE FROM positions WHERE ts < ? AND COALESCE(keep_until,0) < ?", (p_cut, now)).rowcount
+            c2 = con.execute("DELETE FROM trips WHERE fetched_at < ? AND COALESCE(keep_until,0) < ?", (t_cut, now)).rowcount
+            con.commit()
+            try:
+                con.execute("VACUUM")
+            except sqlite3.Error:
+                pass
+            return {"dropped_positions": int(c1 or 0), "dropped_trips": int(c2 or 0)}
+        except sqlite3.Error:
+            return {"dropped_positions": 0, "dropped_trips": 0}
+        finally:
+            con.close()
+
+
+def export_rows(base_dir: str) -> tuple[list[dict], list[dict]]:
+    with _LOCK:
+        con = _conn(base_dir)
+        try:
+            pos = [dict(r) for r in con.execute(
+                "SELECT ts, lat, lon, gps_ts, source FROM positions ORDER BY ts ASC, id ASC").fetchall()]
+            tr = [dict(r) for r in con.execute(
+                "SELECT day, start_time, end_time, distance_km, duration_min, start_lat, start_lon, end_lat, end_lon"
+                " FROM trips ORDER BY day ASC, id ASC").fetchall()]
+            return pos, tr
+        except sqlite3.Error:
+            return [], []
+        finally:
+            con.close()
+
+
+def export_bytes(base_dir: str, fmt: str = "json") -> tuple[bytes, str, str]:
+    """导出全部轨迹数据。返回 (数据, 建议文件名, content-type)。fmt: json / gpx / csv。"""
+    pos, tr = export_rows(base_dir)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    fmt = (fmt or "json").lower()
+    if fmt == "gpx":
+        lines = ['<?xml version="1.0" encoding="UTF-8"?>',
+                 '<gpx version="1.1" creator="BYD远程 (bydkz)" xmlns="http://www.topografix.com/GPX/1/1">',
+                 '  <metadata><name>BYD远程 轨迹导出</name><time>'
+                 + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + '</time></metadata>']
+        segs: list[list[dict]] = []
+        cur: list[dict] = []
+        prev_ts = None
+        for p in pos:
+            if p.get("lat") is None or p.get("lon") is None:
+                continue
+            ts = int(p.get("ts") or 0)
+            if prev_ts is not None and ts - prev_ts > 1800:
+                segs.append(cur)
+                cur = []
+            cur.append(p)
+            prev_ts = ts
+        if cur:
+            segs.append(cur)
+        for i, seg in enumerate(segs):
+            lines.append('  <trk><name>行程 %d</name><trkseg>' % (i + 1))
+            for p in seg:
+                t = int(p.get("gps_ts") or p.get("ts") or 0)
+                lines.append('    <trkpt lat="%.6f" lon="%.6f"><time>%s</time></trkpt>' % (
+                    float(p["lat"]), float(p["lon"]), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))))
+            lines.append('  </trkseg></trk>')
+        lines.append('</gpx>')
+        return ("\n".join(lines) + "\n").encode("utf-8"), f"bydkz-track-{stamp}.gpx", "application/gpx+xml; charset=utf-8"
+    if fmt == "csv":
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["ts", "time_local", "lat", "lon", "gps_ts", "source"])
+        for p in pos:
+            t = int(p.get("ts") or 0)
+            w.writerow([t, time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(t + 8 * 3600)),
+                        p.get("lat"), p.get("lon"), p.get("gps_ts"), p.get("source")])
+        return ("\ufeff" + buf.getvalue()).encode("utf-8"), f"bydkz-track-{stamp}.csv", "text/csv; charset=utf-8"
+    data = {
+        "exported_at": int(time.time()),
+        "exported_at_local": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + 8 * 3600)),
+        "note": "BYD远程 本地轨迹库导出（时间为 Unix 秒；lat/lon 为车端 WGS84 坐标）",
+        "positions": pos,
+        "trips": tr,
+    }
+    return (json.dumps(data, ensure_ascii=False, indent=1) + "\n").encode("utf-8"), f"bydkz-track-{stamp}.json", "application/json; charset=utf-8"
 
 
 def _num(v):

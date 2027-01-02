@@ -636,6 +636,19 @@ class Handler(BaseHTTPRequestHandler):
         if csrf is None:
             self._send_html(panel.login_page())
             return
+        if path == "/panel/export":
+            fmt = (qs.get("fmt") or ["json"])[0].strip().lower()
+            if fmt not in ("json", "gpx", "csv"):
+                fmt = "json"
+            data, name, ctype = store.export_bytes(gw.base_dir, fmt)
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
         page = path.split("/")[-1] if path != "/panel" else "home"
         msg = (qs.get("msg") or [""])[0]
         err = (qs.get("err") or [""])[0]
@@ -720,7 +733,7 @@ class Handler(BaseHTTPRequestHandler):
             allowed = {
                 "jscm", "jssd", "sdcm", "sdmd", "clsd", "cctq", "gbcc", "hbxk", "hbxg",
                 "ktdk9", "ktgb", "ztfk", "ztfg", "zjrk", "zjrg", "ftfk", "ftfg", "fjrk", "fjrg",
-                "gps", "trips",
+                "gps", "trips", "retain_keep", "retain_drop",
             }
             back = "/panel/home"
             ref = self.headers.get("Referer") or ""
@@ -741,6 +754,12 @@ class Handler(BaseHTTPRequestHandler):
                 elif cmd == "trips":
                     r = gw.cmd_trips()
                     msg = f"行程拉取完成：接口返回 {r.get('fetched', 0)} 条，新增入库 {r.get('added', 0)} 条"
+                elif cmd == "retain_keep":
+                    r = store.keep_expired(gw.base_dir, keep_days=int(gw.opts.get("track_keep_days") or 365))
+                    msg = f"已保留 {r['kept_positions']} 个定位点、{r['kept_trips']} 条行程，延长一年"
+                elif cmd == "retain_drop":
+                    r = store.drop_expired(gw.base_dir, keep_days=int(gw.opts.get("track_keep_days") or 365))
+                    msg = f"已丢弃 {r['dropped_positions']} 个定位点、{r['dropped_trips']} 条行程"
                 else:
                     gw.run(cmd)
                     msg = f"指令 {cmd} 已执行"

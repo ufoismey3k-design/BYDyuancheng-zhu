@@ -7,6 +7,8 @@
     python -m bydkz.cli verify          验证控车密码
     python -m bydkz.cli gps             查询一次车辆定位
     python -m bydkz.cli track [天数]    查看本地自动记录的行程
+    python -m bydkz.cli track expire|keep|drop|export   过期数据保留/导出/丢弃（满一年后由用户选择）
+    python -m bydkz.cli web [gps1|panel] 打印远程 Web 访问链接（120 秒有效的签名 URL / 面板地址）
     python -m bydkz.cli ctrl <command> [params_json]
     python -m bydkz.cli serve           启动本地 HTTP API（默认 8889）
     python -m bydkz.cli raw <endpoint> <inner_json>   调试任意接口
@@ -16,8 +18,11 @@
 from __future__ import annotations
 
 import configparser
+import hashlib
+import hmac
 import json
 import os
+import secrets
 import sys
 import time
 
@@ -72,6 +77,10 @@ track_parked = 300
 track_park_after = 1800
 track_wake_window = 600
 track_daily_max = 800
+# 轨迹保留天数（默认 365）：超过后不自动删除，等用户选择 保留/导出/丢弃
+track_keep_days = 365
+# 对外访问地址（可选，cli web 打印远程链接用，如 http://你的IP:8889）
+public_url =
 """
 
 
@@ -142,6 +151,8 @@ def load_config(path: str = INI_PATH) -> tuple[BydConfig, dict]:
         "track_wake_window": int((s.get("track_wake_window") or "600").strip() or 600),
         "track_daily_max": int((s.get("track_daily_max") or "800").strip() or 800),
         "track_move_m": int((s.get("track_move_m") or "60").strip() or 60),
+        "track_keep_days": int((s.get("track_keep_days") or "365").strip() or 365),
+        "public_url": (s.get("public_url") or "").strip(),
     }
     return cfg, server_opts
 
@@ -419,6 +430,45 @@ def main(argv: list[str] | None = None) -> int:
             from . import store
             base = os.path.dirname(os.path.abspath(INI_PATH)) or "."
             store.init(base)
+            keep_days = int(sopts.get("track_keep_days") or 365)
+            sub = (rest[0].strip().lower() if rest else "")
+            if sub == "expire":
+                st = store.expire_stats(base, keep_days)
+                print(f"保留期 {st['keep_days']} 天；超过保留期待处理：{st['positions']} 个定位点、{st['trips']} 条行程"
+                      f"（总定位点 {st['total_positions']} 个）")
+                if st["positions"]:
+                    print("  最早", time.strftime("%Y-%m-%d %H:%M", time.localtime(st["positions_first_ts"])),
+                          "最晚", time.strftime("%Y-%m-%d %H:%M", time.localtime(st["positions_last_ts"])))
+                print("处理方式: track keep（保留一年） / track export <文件.gpx|.json|.csv>（导出） / track drop --yes（丢弃）")
+                return 0
+            if sub == "keep":
+                days = int(rest[1]) if len(rest) > 1 and rest[1].isdigit() else 365
+                r = store.keep_expired(base, extend_days=days, keep_days=keep_days)
+                print(f"已保留 {r['kept_positions']} 个定位点、{r['kept_trips']} 条行程，延长 {days} 天"
+                      f"（到 {time.strftime('%Y-%m-%d', time.localtime(r['keep_until']))}）")
+                return 0
+            if sub == "drop":
+                if "--yes" not in rest and "-y" not in rest:
+                    st = store.expire_stats(base, keep_days)
+                    print(f"将删除超过 {keep_days} 天的 {st['positions']} 个定位点、{st['trips']} 条行程（不可恢复）。"
+                          f"确认请加 --yes：python3 -m bydkz.cli track drop --yes")
+                    return 1
+                r = store.drop_expired(base, keep_days=keep_days)
+                print(f"已丢弃 {r['dropped_positions']} 个定位点、{r['dropped_trips']} 条行程")
+                return 0
+            if sub == "export":
+                if len(rest) > 1:
+                    out = rest[1]
+                    fmt = "gpx" if out.lower().endswith(".gpx") else ("csv" if out.lower().endswith(".csv") else "json")
+                    data, _name, _ct = store.export_bytes(base, fmt)
+                    with open(out, "wb") as f:
+                        f.write(data)
+                    print(f"已导出 {len(data)} 字节到 {out}")
+                else:
+                    data, _name, _ct = store.export_bytes(base, "json")
+                    print("用法: python3 -m bydkz.cli track export <文件.json|.gpx|.csv>；下面直接输出 JSON（前 4000 字节）：")
+                    print(data.decode("utf-8")[:4000])
+                return 0
             days = int(rest[0]) if rest and rest[0].isdigit() else 7
             trips = store.derive_trips(store.positions_since(base, int(time.time()) - days * 86400))
             print(f"最近 {days} 天本地行程: {len(trips)} 次")
@@ -426,6 +476,35 @@ def main(argv: list[str] | None = None) -> int:
                 st = time.strftime("%m-%d %H:%M", time.localtime(t["start_ts"]))
                 et = time.strftime("%H:%M", time.localtime(t["end_ts"]))
                 print(f"  {st}–{et}  {t['distance_km']:.1f} km  {t['duration_min']} 分钟  {t['point_count']} 个点")
+            return 0
+
+        if cmd == "web":
+            what = (rest[0].strip().lower() if rest else "gps1")
+            base_url = (sopts.get("public_url") or "").strip()
+            if not base_url:
+                h = sopts.get("host") or "127.0.0.1"
+                if h in ("0.0.0.0", "::"):
+                    h = "127.0.0.1"
+                base_url = f"http://{h}:{sopts.get('port') or 8889}"
+            base_url = base_url.rstrip("/")
+            if what in ("panel", "web"):
+                print(f"面板地址: {base_url}/panel （需管理密码；仅本机/SSH 隧道或 HTTPS 反代可访问）")
+                print("SSH 隧道: ssh -L 8889:127.0.0.1:8889 root@<主机> 后打开 http://127.0.0.1:8889/panel")
+                return 0
+            tok = ""
+            for t in sopts.get("tokens") or []:
+                if t.get("enabled", True) and t.get("token"):
+                    tok = t["token"]
+                    break
+            tok = tok or sopts.get("sign_key", "")
+            if not tok:
+                print("服务端未配置令牌")
+                return 1
+            ts = str(int(time.time()))
+            n = secrets.token_hex(8)
+            sign = hmac.new(tok.encode("utf-8"), f"{what}|{ts}|{n}".encode("utf-8"), hashlib.sha256).hexdigest()
+            print(f"{base_url}/byd?id={what}&ts={ts}&n={n}&sign={sign}")
+            print("（链接 120 秒内有效且只能用一次；过期后重新执行本命令）")
             return 0
 
         if cmd == "verify":
