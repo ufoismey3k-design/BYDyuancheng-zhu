@@ -36,8 +36,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 蓝牙近场感应前台服务：持续扫描已绑定的车辆蓝牙，按 RSSI 判断“靠近解锁 / 远离锁车”。
@@ -523,7 +525,13 @@ public class ProximityService extends Service {
 
     /** 自动锁车前的拦截检查：返回拦截原因；null 表示可以锁。 */
     private String autoLockBlockedReason() {
-        if (carBtConnected()) {
+        List<String> btNames = connectedBtNames();
+        boolean carBt = false;
+        for (String n : btNames) {
+            if (isCarName(n)) { carBt = true; break; }
+        }
+        CrashLog.log(this, "svc", "自动锁车检查 bt=" + btNames);
+        if (carBt) {
             return "车机蓝牙仍连接（车仍在运行）";
         }
         try {
@@ -542,32 +550,59 @@ public class ProximityService extends Service {
         }
     }
 
-    /** 手机是否连着车机（车载蓝牙音频 A2DP/通话 HFP）：连着说明车机还在运行，不做自动锁车。 */
-    private boolean carBtConnected() {
-        for (String n : connectedBtNames()) {
-            if (isCarName(n)) return true;
-        }
-        return false;
-    }
-
+    /** 当前已连接的车载/音频蓝牙设备名（A2DP + 通话 HFP）。 */
     private List<String> connectedBtNames() {
         List<String> out = new ArrayList<>();
+        BluetoothAdapter ad = null;
         try {
             BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
-            BluetoothAdapter ad = bm != null ? bm.getAdapter() : null;
-            if (ad == null || !ad.isEnabled()) return out;
-            int[] profiles = {BluetoothProfile.A2DP, BluetoothProfile.HEADSET};
-            for (int prof : profiles) {
-                List<BluetoothDevice> devs = bm.getConnectedDevices(prof);
-                if (devs == null) continue;
-                for (BluetoothDevice d : devs) {
-                    String n = null;
-                    try { n = d.getName(); } catch (Throwable ignored) { }
-                    if (n != null && !n.isEmpty() && !out.contains(n)) out.add(n);
-                }
-            }
+            ad = bm != null ? bm.getAdapter() : null;
         } catch (Throwable t) {
-            CrashLog.log(this, "svc", "bt check fail: " + t);
+            CrashLog.log(this, "svc", "bt adapter fail: " + t);
+        }
+        if (ad == null || !ad.isEnabled()) return out;
+        for (int prof : new int[]{BluetoothProfile.A2DP, BluetoothProfile.HEADSET}) {
+            for (String n : profileConnectedNames(ad, prof)) {
+                if (!out.contains(n)) out.add(n);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 取某个经典蓝牙协议（A2DP/HEADSET）当前已连接设备名。
+     * 注意：BluetoothManager.getConnectedDevices 只支持 GATT 类协议，对 A2DP/HEADSET 会抛
+     * "Profile not supported"，必须走 BluetoothAdapter.getProfileProxy 异步拿 BluetoothProfile。
+     */
+    private List<String> profileConnectedNames(final BluetoothAdapter adapter, final int profile) {
+        List<String> out = new ArrayList<>();
+        final CountDownLatch latch = new CountDownLatch(1);
+        final List<BluetoothDevice> holder = new ArrayList<>();
+        BluetoothProfile.ServiceListener listener = new BluetoothProfile.ServiceListener() {
+            @Override public void onServiceConnected(int p, BluetoothProfile proxy) {
+                try {
+                    if (p == profile) {
+                        List<BluetoothDevice> devs = proxy.getConnectedDevices();
+                        if (devs != null) holder.addAll(devs);
+                    }
+                } catch (Throwable ignored) { }
+                try { adapter.closeProfileProxy(p, proxy); } catch (Throwable ignored) { }
+                latch.countDown();
+            }
+            @Override public void onServiceDisconnected(int p) { latch.countDown(); }
+        };
+        try {
+            if (!adapter.getProfileProxy(this, listener, profile)) return out;
+            latch.await(1500, TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            CrashLog.log(this, "svc", "profile proxy fail " + profile + ": " + t);
+            return out;
+        }
+        for (BluetoothDevice d : holder) {
+            try {
+                String n = d.getName();
+                if (n != null && !n.isEmpty() && !out.contains(n)) out.add(n);
+            } catch (Throwable ignored) { }
         }
         return out;
     }
